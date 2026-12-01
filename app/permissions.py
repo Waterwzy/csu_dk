@@ -1,12 +1,20 @@
-"""数据目录/文件权限：密码虽加密落库，但邮箱、学号、坐标、记录都是明文。"""
+"""数据目录/文件权限：密码虽加密落库，但学号、坐标、记录都是明文。
+
+Windows 没有 POSIX 权限位（os.chmod 只能改只读属性），因此直接跳过；
+Windows 上请用 BitLocker + 账户隔离保护数据目录。
+"""
 from __future__ import annotations
 
 import os
 from pathlib import Path
 
+_IS_WINDOWS = os.name == "nt"
+
 
 def harden_dir(path: Path, mode: int = 0o700) -> bool:
     path.mkdir(parents=True, exist_ok=True, mode=mode)
+    if _IS_WINDOWS:
+        return False
     if (path.stat().st_mode & 0o777) == mode:
         return False
     path.chmod(mode)
@@ -14,6 +22,8 @@ def harden_dir(path: Path, mode: int = 0o700) -> bool:
 
 
 def harden_file(path: Path, mode: int = 0o600) -> bool:
+    if _IS_WINDOWS:
+        return False
     try:
         stat = path.stat()
     except FileNotFoundError:
@@ -35,5 +45,6 @@ def harden_files(paths: list[Path], mode: int = 0o600) -> list[Path]:
     return changed
 
 
-# 最早执行：之后创建的文件（含 SQLite 的 -wal/-shm）默认 600
-os.umask(0o077)
+# 最早执行：之后创建的文件（含 SQLite 的 -wal/-shm）默认 600（仅 POSIX 生效）
+if not _IS_WINDOWS:
+    os.umask(0o077)

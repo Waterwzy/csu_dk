@@ -16,18 +16,21 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 EXAMPLE = PROJECT_ROOT / ".env.example"
 
 
+def read_example() -> str:
+    # .env.example 按约定保存为 UTF-8（无 BOM）；Windows 默认编码不是 UTF-8，必须显式指定。
+    return EXAMPLE.read_text(encoding="utf-8")
+
+
 def documented() -> dict[str, str]:
-    return dict(re.findall(r"^([A-Z_]+)=(.*)$", EXAMPLE.read_text(), re.M))
+    return dict(re.findall(r"^([A-Z_]+)=(.*)$", read_example(), re.M))
 
 
 SPECIAL = {
     "CSU_DK_TZ": "UTC",                          # 必须是合法时区
-    "CSU_DK_ALLOWED_EMAILS": "someone@example.com",  # 必须是合法邮箱
     "CSU_DK_HOST": "0.0.0.0",
     "CSU_DK_CHECKIN_START": "19:30",
     "CSU_DK_COOKIE_SECURE": "true",            # 示例建议值与代码默认值不同
-    "MAIL_FROM": "Changed <changed@example.com>",
-    "PLUNK_API_URL": "https://mail.example.com",
+    "CSU_DK_ADMIN_PASSWORD": "changed-password",
 }
 
 
@@ -52,67 +55,31 @@ def test_data_dir_defaults_into_project(monkeypatch):
     monkeypatch.delenv("CSU_DK_DATA_DIR", raising=False)
     monkeypatch.delenv("CSU_DK_TEST_DATA_DIR", raising=False)
     assert Settings().data_dir == PROJECT_ROOT / "data"
-    assert "CSU_DK_HOME" not in EXAMPLE.read_text()
+    assert "CSU_DK_HOME" not in read_example()
     # 测试别名仅供 test/conftest.py 使用：.env.example 里可以提及，但不许启用赋值
-    assert not re.search(r"^CSU_DK_TEST_DATA_DIR=", EXAMPLE.read_text(), re.M)
+    assert not re.search(r"^CSU_DK_TEST_DATA_DIR=", read_example(), re.M)
 
 
-def test_blank_plunk_settings_are_treated_as_unset(monkeypatch):
-    monkeypatch.setenv("PLUNK_API_URL", "")
-    monkeypatch.setenv("PLUNK_SECRET_KEY", "")
-    settings = Settings()
-    assert settings.plunk_api_url == "https://next-api.useplunk.com"
-    assert settings.plunk_secret_key == ""
+def test_admin_password_is_stripped(monkeypatch):
+    monkeypatch.setenv("CSU_DK_ADMIN_PASSWORD", "  s3cret  ")
+    assert Settings().admin_password == "s3cret"
 
 
-@pytest.mark.parametrize("value", [
-    "ftp://mail.example.com",
-    "https://user:pass@mail.example.com",
-    "mail.example.com",
-])
-def test_plunk_api_url_rejects_invalid_values(monkeypatch, value):
-    monkeypatch.setenv("PLUNK_API_URL", value)
-    with pytest.raises(ValueError, match="PLUNK_API_URL"):
-        Settings()
+def test_blank_admin_password_means_login_disabled(monkeypatch):
+    monkeypatch.setenv("CSU_DK_ADMIN_PASSWORD", "   ")
+    assert Settings().admin_password == ""
 
 
-def test_mail_from_must_be_a_valid_sender(monkeypatch):
-    monkeypatch.setenv("MAIL_FROM", "not-an-email")
-    with pytest.raises(ValueError, match="MAIL_FROM"):
-        Settings()
+def test_removed_mail_and_proxy_settings_are_gone():
+    """单机版删掉了邮件与多出口代理配置；再配置这些变量不应影响启动。"""
+    for name in ("mail_from", "parse_mail_from", "allowed_emails", "outbound_proxies",
+                 "code_minutes", "code_cooldown_seconds", "plunk_secret_key", "plunk_api_url"):
+        assert not hasattr(Settings(), name), f"{name} 应已删除"
 
 
-SUGGESTIONS = {
-    "MAIL_FROM", "CSU_DK_ALLOWED_EMAILS", "CSU_DK_COOKIE_SECURE",
-}
-
-
-def test_outbound_proxies_are_split_and_deduplicated(monkeypatch):
-    monkeypatch.setenv(
-        "CSU_DK_PROXIES",
-        "http://127.0.0.1:1091, http://127.0.0.1:1092,http://127.0.0.1:1091",
-    )
-    assert Settings().outbound_proxies == (
-        "http://127.0.0.1:1091",
-        "http://127.0.0.1:1092",
-    )
-
-
-@pytest.mark.parametrize("value", [
-    "127.0.0.1:1091",
-    "ftp://127.0.0.1:1091",
-    "socks5://127.0.0.1:1091",      # 没装 PySocks，装了也用不了，直接拒绝
-    "socks5h://127.0.0.1:1091",
-    "http://127.0.0.1",
-    "http://127.0.0.1:not-a-port",
-])
-def test_outbound_proxies_reject_invalid_urls(monkeypatch, value):
-    monkeypatch.setenv("CSU_DK_PROXIES", value)
-    with pytest.raises(ValueError, match="CSU_DK_PROXIES 里有非法代理地址"):
-        Settings()
-
-
-def test_documented_values_match_code_defaults():
+def test_documented_values_match_code_defaults(monkeypatch):
+    # conftest 会设置管理员口令环境变量；比对默认值前先还原，否则会误报不一致。
+    monkeypatch.delenv("CSU_DK_ADMIN_PASSWORD", raising=False)
     aliases = {}
     for field_name, field in Settings.model_fields.items():
         alias = field.validation_alias
@@ -120,8 +87,6 @@ def test_documented_values_match_code_defaults():
 
     mismatches = []
     for var, value in documented().items():
-        if var in SUGGESTIONS:
-            continue
         field_name = aliases.get(var)
         assert field_name, f"{var} 写在 .env.example 里，配置类却没有对应字段"
         default = getattr(Settings(), field_name)

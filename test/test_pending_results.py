@@ -49,7 +49,9 @@ def test_disabled_account_finishes_manual_verification(account, monkeypatch):
 
 def test_pending_state_survives_page_refresh(account):
     client = TestClient(app)
-    client.cookies.set(auth.SESSION_COOKIE, auth.create_session(account["user_id"]))
+    # create_session 已删除；单机版只有内部 _insert_session，这里直接造一条有效会话。
+    client.cookies.set(auth.SESSION_COOKIE,
+                       auth._insert_session(account["user_id"], local_now(cfg.config.tz)))
 
     for path in ("/dashboard", "/ui/accounts"):
         response = client.get(path)

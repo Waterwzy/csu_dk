@@ -1,6 +1,8 @@
 """验证码识别链路：绝不真打学校，更绝不拿空验证码去提交（每次失败登录都在喂学校风控）。"""
 from __future__ import annotations
 
+import os
+
 import pytest
 
 from app.checkin import _CREDENTIAL_ERRORS as checkin_credential_errors
@@ -267,7 +269,8 @@ def test_evidence_is_kept_for_later_inspection(monkeypatch):
     debug_dir = cfg.DATA_DIR / "captcha-debug"
     assert (debug_dir / "last-login-page.html").exists()
     assert (debug_dir / "last-captcha.png").read_bytes() == b"\x89PNG-fake"
-    assert oct((debug_dir / "last-captcha.png").stat().st_mode)[-3:] == "600", "现场证据也要收紧权限"
+    if os.name != "nt":
+        assert oct((debug_dir / "last-captcha.png").stat().st_mode)[-3:] == "600", "现场证据也要收紧权限"
 
 
 @pytest.mark.parametrize(("raw", "expected"), [

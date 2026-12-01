@@ -75,14 +75,14 @@ def load_cookies(session: requests.Session, raw: str | None) -> None:
 
 
 def new_session(proxy: str | None = None) -> requests.Session:
+    """单机版直连学校；proxy 参数保留只为兼容 switch_exit 的旧调用。"""
     if proxy is None:
         proxy = exits.current()
-    if not proxy:
-        raise ExitUnreachableError()
     session = requests.Session()
     session.trust_env = False
-    session.csu_exit = proxy
-    session.proxies.update({"http": proxy, "https": proxy})
+    session.csu_exit = proxy or ""
+    if proxy:
+        session.proxies.update({"http": proxy, "https": proxy})
     return session
 
 
@@ -90,7 +90,7 @@ class ZhxgClient:
     def __init__(self, session: requests.Session | None = None, casual: str | None = None,
                  token: str | None = None, cookies: str | None = None):
         self.session = session or new_session()
-        self.exit = self.session.csu_exit if hasattr(self.session, "csu_exit") else exits.current()
+        self.exit = getattr(self.session, "csu_exit", "") or ""
         if cookies:
             load_cookies(self.session, cookies)
         self.casual = casual or generate_casual(16)
@@ -124,8 +124,9 @@ class ZhxgClient:
         return self._exchange_callback(html)
 
     def _fail_exit(self, error: requests.exceptions.ConnectionError) -> None:
-        """代理连接失败时冷却出口。"""
-        exits.mark_unreachable(self.exit)
+        """连接失败按出口故障处理：交给上层重试/延后，而不是当成业务失败。"""
+        if self.exit:
+            exits.mark_unreachable(self.exit)
         raise ExitUnreachableError() from error
 
     def _post(self, url: str, **kwargs) -> requests.Response:

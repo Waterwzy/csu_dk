@@ -1,10 +1,10 @@
-"""智慧学工客户端的 Cookie 和出口切换。"""
+"""智慧学工客户端：Cookie 读写与单机版直连语义。"""
 from __future__ import annotations
 
 import pytest
 import requests
 
-from app import config as cfg
+from app import exits
 from app.csu.zhxg import ZhxgClient, load_cookies, new_session
 from app.errors import ExitUnreachableError
 
@@ -37,33 +37,48 @@ def test_invalid_cookie_data_is_ignored():
     assert session.cookies.get("CASTGC") is None
 
 
-def test_switch_exit_preserves_cookies_and_rebuilds_proxies(monkeypatch):
+def test_switch_exit_preserves_cookies_and_rebuilds_direct_session():
     client = ZhxgClient()
     original = client.session
     client.session.cookies.set("CASTGC", "TGT-1234", domain="ca.csu.edu.cn", path="/authserver")
-    monkeypatch.setattr("app.exits.current", lambda: "http://fallback:1091")
 
-    client.switch_exit("http://fallback:1091")
+    client.switch_exit()
 
     assert client.session is not original
-    assert client.exit == "http://fallback:1091"
-    assert client.session.proxies == {
-        "http": "http://fallback:1091", "https": "http://fallback:1091",
-    }
+    assert client.exit == ""
+    assert client.session.csu_exit == ""
+    assert client.session.proxies == {}
+    assert client.session.trust_env is False
     assert client.session.cookies.get("CASTGC", domain="ca.csu.edu.cn") == "TGT-1234"
 
 
-@pytest.mark.parametrize("stage", ["cas", "token", "business"])
-def test_connection_failure_on_proxy_exit_cools_it_down(monkeypatch, stage):
-    from app import exits
+def test_new_session_is_direct_and_ignores_environment_proxies(monkeypatch):
+    monkeypatch.setenv("HTTP_PROXY", "http://untrusted:9999")
+    monkeypatch.setenv("HTTPS_PROXY", "http://untrusted:9999")
+    monkeypatch.setenv("ALL_PROXY", "http://untrusted:9999")
+    monkeypatch.setenv("NO_PROXY", "")
 
-    monkeypatch.setattr(cfg, "config", cfg.config.model_copy(
-        update={"outbound_proxies": ("http://127.0.0.1:1092",)}))
-    exits.reset()
+    session = new_session()
+
+    assert session.trust_env is False
+    assert session.proxies == {}
+    assert session.csu_exit == ""
+    settings = session.merge_environment_settings("https://ca.csu.edu.cn/", {}, False, True, None)
+    assert settings["proxies"] == {}, "不能让系统代理劫持直连学校的请求"
+
+    legacy = new_session("")
+    assert legacy.trust_env is False
+    assert legacy.proxies == {}
+    assert legacy.csu_exit == ""
+
+
+@pytest.mark.parametrize("stage", ["cas", "token", "business"])
+def test_connection_failure_on_direct_exit_is_not_cooled(monkeypatch, stage):
     client = ZhxgClient()
+    assert client.exit == ""
     error = requests.exceptions.ConnectionError("connection reset: /cas?ticket=private-ticket&token=private-token")
-    events = []
-    monkeypatch.setattr(exits, "log_event", lambda event, **fields: events.append((event, fields)))
+    marked = []
+    monkeypatch.setattr(exits, "mark_unreachable", lambda exit_: marked.append(exit_))
 
     def disconnect(*_args, **_kwargs):
         raise error
@@ -78,32 +93,9 @@ def test_connection_failure_on_proxy_exit_cools_it_down(monkeypatch, stage):
         operations[stage]()
 
     assert caught.value.__cause__ is error
-    assert exits.summary() == {"healthy": 0, "total": 1}
-    assert exits.current() == "http://127.0.0.1:1092"
-    assert [event for event, _fields in events] == ["exit.unreachable"]
+    assert marked == [], "直连没有可标记的出口"
+    assert exits.current() == ""
+    assert exits.available() is True
+    assert exits.summary() == {"healthy": 1, "total": 1}, "直连失败不冷却出口"
     for secret in ("private-ticket", "private-token"):
         assert secret not in str(caught.value)
-        assert secret not in str(events)
-
-
-def test_missing_proxy_prevents_session_creation(monkeypatch):
-    from app import exits
-    from app.errors import AppError
-
-    monkeypatch.setattr(cfg, "config", cfg.config.model_copy(update={"outbound_proxies": ()}))
-    exits.reset()
-    with pytest.raises(AppError, match="未配置校园网代理"):
-        ZhxgClient()
-    with pytest.raises(ExitUnreachableError):
-        new_session("")
-
-
-def test_session_uses_configured_proxy_despite_environment(monkeypatch):
-    monkeypatch.setenv("HTTPS_PROXY", "http://untrusted:9999")
-    monkeypatch.setenv("NO_PROXY", "*")
-    session = new_session("http://127.0.0.1:1091")
-    settings = session.merge_environment_settings("https://ca.csu.edu.cn/", {}, False, True, None)
-    assert session.trust_env is False
-    assert settings["proxies"] == {
-        "http": "http://127.0.0.1:1091", "https": "http://127.0.0.1:1091",
-    }

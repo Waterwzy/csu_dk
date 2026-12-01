@@ -1,18 +1,14 @@
-"""配置与主密钥管理。"""
+"""配置与主密钥管理（单机版：管理员口令登录、直连学校、无邮件）。"""
 from __future__ import annotations
 
 import base64
 import ipaddress
 import os
-import re
 import secrets
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Annotated
-from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
-from email_validator import EmailNotValidError, validate_email
 from pydantic import AliasChoices, Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
@@ -23,28 +19,6 @@ from .validate import parse_hm
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 ENV_FILE = os.environ.get("CSU_DK_ENV_FILE", str(PROJECT_ROOT / ".env"))
 KEY_BYTES = 32
-_NAMED_FROM = re.compile(r"^(?P<name>.*?)\s*<(?P<email>[^<>\s]+)>\s*$")
-
-
-def parse_mail_from(value: str) -> str | dict[str, str]:
-    """解析发件人地址及显示名称。"""
-    raw = value.strip()
-    match = _NAMED_FROM.fullmatch(raw)
-    email = match.group("email") if match else raw
-    try:
-        normalized = validate_email(email, check_deliverability=False).normalized
-    except EmailNotValidError as error:
-        raise ValueError(f"MAIL_FROM 不是合法发件人：{value}") from error
-    name = match.group("name").strip().strip('"') if match else ""
-    if name:
-        return {"name": name, "email": normalized}
-    return normalized
-
-
-@dataclass(frozen=True)
-class Limit:
-    window_ms: int
-    max: int
 
 
 class Settings(BaseSettings):
@@ -62,10 +36,10 @@ class Settings(BaseSettings):
     port: int = Field(default=8443, ge=1, le=65535)
     tz: str = "Asia/Shanghai"
 
+    # 单机版唯一登录方式：管理员口令。留空则拒绝登录（fail closed），启动时告警。
+    admin_password: str = ""
+
     session_days: int = Field(default=14, ge=1, le=3650)
-    code_minutes: int = Field(default=10, ge=1, le=1440)
-    code_cooldown_seconds: int = Field(default=60, ge=1, le=86_400, validation_alias="CSU_DK_CODE_COOLDOWN")
-    allowed_emails: Annotated[tuple[str, ...], NoDecode] = ()
     max_accounts_per_user: int = Field(default=5, ge=1, le=100, validation_alias="CSU_DK_MAX_ACCOUNTS")
     max_sessions_per_user: int = Field(default=5, ge=1, le=100, validation_alias="CSU_DK_MAX_SESSIONS")
     record_retention_days: int = Field(default=10, ge=1, le=3650)
@@ -88,28 +62,17 @@ class Settings(BaseSettings):
     cred_fail_max_ip: int = Field(default=10, ge=1, le=1000,
                                   validation_alias="CSU_DK_CRED_FAIL_MAX_IP")
     cred_fail_cooldown_seconds: int = Field(default=900, ge=1, le=86_400,
-                                           validation_alias="CSU_DK_CRED_FAIL_COOLDOWN")
+                                            validation_alias="CSU_DK_CRED_FAIL_COOLDOWN")
     checkin_start: str = "18:00"
     checkin_jitter_meters: int = Field(default=50, ge=0, le=300)
     # 其他类型打卡无历史地点时使用。
     other_dkdz: str = Field(default="中南大学", validation_alias="CSU_DK_OTHER_DKDZ")
 
-    # 仅信任明确配置的代理，由 Uvicorn 解析 XFF。
+    # 单机部署默认只监听回环；若未来放到反向代理后面，再按需开启。
     trust_proxy: bool = False
     trusted_proxies: Annotated[tuple[str, ...], NoDecode] = Field(
         default=(), validation_alias="CSU_DK_TRUSTED_PROXIES")
-    outbound_proxies: Annotated[tuple[str, ...], NoDecode] = Field(
-        default=(), validation_alias="CSU_DK_PROXIES")
     cookie_secure: bool = False
-
-    # 同一 IP 和同一邮箱分别统计每日验证码请求次数，采用相同上限
-    login_code_daily_max: int = Field(default=10, ge=1, le=1000)
-    # 同一 IP 每 30 分钟内的验证码校验上限
-    login_code_verify_max: int = Field(default=5, ge=1, le=1000)
-
-    plunk_secret_key: str = Field(default="", validation_alias="PLUNK_SECRET_KEY")
-    plunk_api_url: str = Field(default="https://next-api.useplunk.com", validation_alias="PLUNK_API_URL")
-    mail_from: str = Field(default="", validation_alias="MAIL_FROM")
 
     @field_validator("data_dir", mode="before")
     @classmethod
@@ -119,70 +82,10 @@ class Settings(BaseSettings):
             raise ValueError("数据目录不能为空")
         return value
 
-    @field_validator("plunk_secret_key", mode="before")
+    @field_validator("admin_password", mode="before")
     @classmethod
-    def _blank_plunk_secret(cls, value: object) -> object:
-        return "" if value in ("", None) else str(value).strip()
-
-    @field_validator("plunk_api_url", mode="before")
-    @classmethod
-    def _blank_plunk_url(cls, value: object) -> object:
-        if value in ("", None):
-            return "https://next-api.useplunk.com"
-        return str(value).strip().rstrip("/")
-
-    @field_validator("plunk_api_url")
-    @classmethod
-    def _valid_plunk_url(cls, value: str) -> str:
-        parsed = urlsplit(value)
-        if parsed.scheme not in {"http", "https"} or not parsed.hostname or parsed.username or parsed.password:
-            raise ValueError(f"PLUNK_API_URL 不是合法的 http(s) 地址：{value}")
-        return value
-
-    @field_validator("mail_from")
-    @classmethod
-    def _valid_mail_from(cls, value: str) -> str:
-        value = value.strip()
-        if value:
-            parse_mail_from(value)
-        return value
-
-    @field_validator("allowed_emails", mode="before")
-    @classmethod
-    def _split_emails(cls, value: object) -> tuple[str, ...]:
-        if isinstance(value, (tuple, list)):
-            items = [str(item).strip() for item in value]
-        else:
-            items = [item.strip() for item in str(value or "").split(",")]
-        cleaned = []
-        for item in items:
-            if not item:
-                continue
-            try:
-                cleaned.append(validate_email(item, check_deliverability=False).normalized.lower())
-            except EmailNotValidError as error:
-                raise ValueError(f"CSU_DK_ALLOWED_EMAILS 里有非法邮箱：{item}（{error}）") from error
-        return tuple(cleaned)
-
-    @field_validator("outbound_proxies", mode="before")
-    @classmethod
-    def _split_proxies(cls, value: object) -> tuple[str, ...]:
-        if isinstance(value, (tuple, list)):
-            items = [str(item).strip() for item in value]
-        else:
-            items = [item.strip() for item in str(value or "").split(",")]
-        proxies = tuple(dict.fromkeys(item for item in items if item))
-        for proxy in proxies:
-            try:
-                parsed = urlsplit(proxy)
-                port = parsed.port
-            except ValueError as error:
-                raise ValueError(f"CSU_DK_PROXIES 里有非法代理地址：{proxy}") from error
-            if parsed.scheme != "http" or not parsed.hostname or port is None:
-                raise ValueError(
-                    f"CSU_DK_PROXIES 里有非法代理地址：{proxy}；"
-                    "仅支持带端口的 http:// 代理（socks5 需要额外的 PySocks 依赖，本项目不带）")
-        return proxies
+    def _strip_admin_password(cls, value: object) -> str:
+        return str(value or "").strip()
 
     @field_validator("trusted_proxies", mode="before")
     @classmethod
@@ -225,14 +128,6 @@ class Settings(BaseSettings):
             raise ValueError("CSU_DK_HOST 不能为空")
         return self
 
-    @property
-    def request_ip(self) -> Limit:
-        return Limit(86_400_000, self.login_code_daily_max)
-
-    @property
-    def verify_ip(self) -> Limit:
-        return Limit(1_800_000, self.login_code_verify_max)
-
 
 try:
     config = Settings()
@@ -259,12 +154,14 @@ def validate_key(text: str) -> tuple[bool, str | None]:
     return True, None
 
 
-@dataclass(frozen=True)
 class MasterKeyInfo:
-    exists: bool
-    valid: bool
-    detail: str | None
-    key: str | None
+    __slots__ = ("detail", "exists", "key", "valid")
+
+    def __init__(self, exists: bool, valid: bool, detail: str | None, key: str | None):
+        self.exists = exists
+        self.valid = valid
+        self.detail = detail
+        self.key = key
 
 
 def inspect_master_key() -> MasterKeyInfo:

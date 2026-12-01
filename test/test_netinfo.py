@@ -110,16 +110,16 @@ def test_proxy_startup_options_require_explicit_addresses(monkeypatch):
 def seen_ips(monkeypatch):
     seen: list[str] = []
 
-    def fake_request_login_code(_email, ip="unknown"):
+    def fake_login_with_password(_password, ip="unknown"):
         seen.append(ip)
-        return {"sent": True}
+        return auth.VerifyResult(ok=True, user=auth.local_user(), token="composition-token")
 
-    monkeypatch.setattr(auth, "request_login_code", fake_request_login_code)
+    monkeypatch.setattr(auth, "login_with_password", fake_login_with_password)
     return seen
 
 
 def capture_ip(seen_ips, client: TestClient, headers=None) -> str:
-    response = client.post("/api/auth/request-code", json={"email": "compose@example.com"},
+    response = client.post("/api/auth/login", json={"password": "compose-password"},
                            headers=headers)
     assert response.status_code == 200, response.text
     assert seen_ips, "未捕获到 client_ip"

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import base64
+import os
 
 import pytest
 
@@ -57,9 +58,23 @@ def test_decrypt_never_creates_key():
         decrypt_secret(payload)
 
 
+@pytest.mark.skipif(os.name == "nt", reason="Windows 没有 POSIX 权限位（os.chmod 只改只读属性）")
 def test_master_key_permissions_fixed():
     cfg.ensure_master_key()
     cfg.MASTER_KEY_PATH.chmod(0o644)
     cfg.reset_master_key_cache()
     cfg.read_master_key()
     assert cfg.MASTER_KEY_PATH.stat().st_mode & 0o777 == 0o600
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows 专属：harden_* 明确跳过而不是假装成功")
+def test_windows_hardening_is_a_noop():
+    from app.permissions import harden_dir, harden_file
+
+    cfg.ensure_master_key()
+    cfg.MASTER_KEY_PATH.chmod(0o644)
+    cfg.reset_master_key_cache()
+    # 密钥仍可正常读取；只是没有 POSIX 权限可加。
+    assert cfg.read_master_key() == cfg.read_master_key()
+    assert harden_file(cfg.MASTER_KEY_PATH, 0o600) is False
+    assert harden_dir(cfg.DATA_DIR, 0o700) is False

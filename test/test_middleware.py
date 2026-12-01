@@ -2,16 +2,15 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import timedelta
+import json
 
 import pytest
+from conftest import ADMIN_PASSWORD, login
 from fastapi.testclient import TestClient
 from starlette.datastructures import MutableHeaders
 
-from app import auth, db
-from app import config as cfg
+from app import auth
 from app import middleware as mw
-from app.clock import local_now, to_local_iso
 from app.main import app
 
 SECURITY_HEADERS = {
@@ -31,21 +30,7 @@ LIMIT = mw.MAX_BODY_BYTES
 
 @pytest.fixture()
 def client():
-    for limiter in auth.limiters.values():
-        limiter.reset()
     return TestClient(app)
-
-
-def inject_code(email: str, code: str) -> None:
-    now = local_now(cfg.config.tz)
-    db.insert_login_code(email, auth.hash_login_code(email, code),
-                         to_local_iso(now + timedelta(minutes=10)), to_local_iso(now))
-
-
-def login(client: TestClient, email: str) -> None:
-    inject_code(email, "424242")
-    response = client.post("/api/auth/verify", json={"email": email, "code": "424242"})
-    assert response.status_code == 200, response.text
 
 
 def assert_security_headers(headers) -> None:
@@ -59,9 +44,31 @@ def test_cache_control_policy_by_path(client):
     assert client.get("/").headers["cache-control"] == "no-cache"
     assert client.get("/static/app.css").headers["cache-control"] == "no-cache"
     assert client.get("/api/health").headers["cache-control"] == "no-store"
-    assert client.post("/ui/code", data={"email": "mw-ui@example.com"}).headers["cache-control"] == "no-store"
-    login(client, "mw-dash@example.com")
+    assert client.post("/ui/login", data={"password": "wrong"}).headers["cache-control"] == "no-store"
+    login(client)
     assert client.get("/dashboard").headers["cache-control"] == "no-store"
+
+
+def test_ui_failures_fragment_is_no_store_and_guards_login(client):
+    """/ui/failures 是新增片段：未登录跳登录页，已登录不落缓存。"""
+    anonymous = client.get("/ui/failures", follow_redirects=False)
+    assert anonymous.status_code == 303
+    assert anonymous.headers["location"] == "/"
+    assert anonymous.headers["cache-control"] == "no-store"
+    assert_security_headers(anonymous.headers)
+
+    htmx = client.get("/ui/failures", headers={"hx-request": "true"})
+    assert htmx.status_code == 204
+    assert htmx.headers["hx-redirect"] == "/"
+    assert htmx.headers["cache-control"] == "no-store"
+    assert_security_headers(htmx.headers)
+
+    login(client)
+    fragment = client.get("/ui/failures")
+    assert fragment.status_code == 200
+    assert "最近失败记录" in fragment.text
+    assert fragment.headers["cache-control"] == "no-store"
+    assert_security_headers(fragment.headers)
 
 
 def test_security_headers_cover_success_redirect_and_client_errors(client):
@@ -69,23 +76,20 @@ def test_security_headers_cover_success_redirect_and_client_errors(client):
         client.get("/api/health"),                                   # 200
         client.get("/dashboard", follow_redirects=False),            # 303
         client.get("/api/accounts"),                                 # 401
-        client.post("/api/auth/verify", json={"email": "nope", "code": "1"}),  # 400
+        client.post("/api/auth/login", json={"password": "wrong"}),  # 400
     ]
     for response in responses:
         assert_security_headers(response.headers)
 
 
-def test_unexpected_error_500_carries_headers(client, monkeypatch):
+def test_unexpected_error_500_carries_headers(monkeypatch):
     """路由异常仍带安全响应头。"""
-    inject_code("mw-500@example.com", "424242")
-
     def boom(*_args, **_kwargs):
         raise RuntimeError("模拟建会话失败")
 
     monkeypatch.setattr(auth, "_insert_session", boom)
     no_raise = TestClient(app, raise_server_exceptions=False)
-    response = no_raise.post("/api/auth/verify",
-                             json={"email": "mw-500@example.com", "code": "424242"})
+    response = no_raise.post("/api/auth/login", json={"password": ADMIN_PASSWORD})
     assert response.status_code == 500
     assert response.json() == {"error": "服务端内部错误"}
     assert response.headers["cache-control"] == "no-store"
@@ -94,16 +98,13 @@ def test_unexpected_error_500_carries_headers(client, monkeypatch):
 
 def test_error_handler_crash_fallback_500_carries_headers(monkeypatch):
     """异常处理器出错时由外层中间件兜底。"""
-    inject_code("mw-500x@example.com", "424242")
-
     def boom(*_args, **_kwargs):
         raise RuntimeError("模拟错误处理器崩溃")
 
     monkeypatch.setattr(auth, "_insert_session", boom)
     monkeypatch.setattr("app.main._json_error", boom)
     no_raise = TestClient(app, raise_server_exceptions=False)
-    response = no_raise.post("/api/auth/verify",
-                             json={"email": "mw-500x@example.com", "code": "424242"})
+    response = no_raise.post("/api/auth/login", json={"password": ADMIN_PASSWORD})
     assert response.status_code == 500
     assert response.json() == {"error": "服务端内部错误"}
     assert response.headers["cache-control"] == "no-store"
@@ -112,16 +113,13 @@ def test_error_handler_crash_fallback_500_carries_headers(monkeypatch):
 
 def test_error_handler_crash_still_raises_for_server_logging(monkeypatch):
     """兜底后继续抛错，保留服务器日志。"""
-    inject_code("mw-500y@example.com", "424242")
-
     def boom(*_args, **_kwargs):
         raise RuntimeError("模拟错误处理器崩溃")
 
     monkeypatch.setattr(auth, "_insert_session", boom)
     monkeypatch.setattr("app.main._json_error", boom)
     with pytest.raises(RuntimeError, match="模拟错误处理器崩溃"):
-        TestClient(app).post("/api/auth/verify",
-                             json={"email": "mw-500y@example.com", "code": "424242"})
+        TestClient(app).post("/api/auth/login", json={"password": ADMIN_PASSWORD})
 
 
 # 请求体上限
@@ -134,7 +132,7 @@ def chunked(large: bytes):
 
 
 def test_declared_oversize_json_rejected_before_read(client):
-    response = client.post("/api/auth/verify", json={"email": "a@b.c", "code": "x" * 200_000})
+    response = client.post("/api/auth/login", json={"password": "x" * 200_000})
     assert response.status_code == 413
     assert response.json() == {"error": "请求体过大（上限 64KB）", "code": "payload_too_large"}
     assert response.headers["cache-control"] == "no-store"
@@ -142,7 +140,7 @@ def test_declared_oversize_json_rejected_before_read(client):
 
 
 def test_declared_oversize_htmx_keeps_reswap(client):
-    response = client.post("/ui/code", data={"email": "mw-hx@example.com", "extra": "x" * 200_000},
+    response = client.post("/ui/login", data={"password": "x" * 200_000},
                            headers={"hx-request": "true"})
     assert response.status_code == 413
     assert response.json()["code"] == "payload_too_large"
@@ -151,7 +149,7 @@ def test_declared_oversize_htmx_keeps_reswap(client):
 
 
 def test_chunked_oversize_json_rejected_by_actual_bytes(client):
-    response = client.post("/api/auth/verify", content=chunked(b"x" * (LIMIT + 4096)),
+    response = client.post("/api/auth/login", content=chunked(b"x" * (LIMIT + 4096)),
                            headers={"content-type": "application/json"})
     assert response.status_code == 413
     assert response.json() == {"error": "请求体过大（上限 64KB）", "code": "payload_too_large"}
@@ -160,7 +158,7 @@ def test_chunked_oversize_json_rejected_by_actual_bytes(client):
 
 
 def test_chunked_oversize_form_rejected_by_actual_bytes(client):
-    response = client.post("/ui/code", content=chunked(b"x" * (LIMIT + 4096)),
+    response = client.post("/ui/login", content=chunked(b"x" * (LIMIT + 4096)),
                            headers={"content-type": "application/x-www-form-urlencoded"})
     assert response.status_code == 413
     assert response.json()["code"] == "payload_too_large"
@@ -168,18 +166,19 @@ def test_chunked_oversize_form_rejected_by_actual_bytes(client):
 
 
 def test_chunked_undersize_json_parses_normally(client):
-    inject_code("mw-chunk@example.com", "424242")
-    payload = b'{"email": "mw-chunk@example.com", "code": "424242"}'
-    response = client.post("/api/auth/verify", content=chunked(payload),
+    payload = json.dumps({"password": ADMIN_PASSWORD}).encode()
+    response = client.post("/api/auth/login", content=chunked(payload),
                            headers={"content-type": "application/json"})
     assert response.status_code == 200, response.text
+    assert response.json()["ok"] is True
 
 
 def test_chunked_undersize_form_parses_normally(client):
-    response = client.post("/ui/code", content=chunked(b"email=mw-form@example.com"),
-                           headers={"content-type": "application/x-www-form-urlencoded"})
-    assert response.status_code == 200, response.text
-    assert "验证码" in response.text
+    response = client.post("/ui/login", content=chunked(f"password={ADMIN_PASSWORD}".encode()),
+                           headers={"content-type": "application/x-www-form-urlencoded",
+                                    "hx-request": "true"})
+    assert response.status_code == 204, response.text
+    assert response.headers["hx-redirect"] == "/dashboard"
 
 
 # ASGI 边界

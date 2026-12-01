@@ -68,13 +68,12 @@ def run_startup_checks() -> dict:
         log_event("startup.credentials_unavailable", reason=reason, flagged=len(report["flagged"]),
                   total=len(accounts), key_exists=bool(key.exists))
 
-    loopback = cfg.config.host in ("127.0.0.1", "localhost", "::1")
-    if not cfg.config.allowed_emails and not loopback:
+    if not cfg.config.admin_password:
         warn_block([
-            f"⚠️  未设置 CSU_DK_ALLOWED_EMAILS 且监听 {cfg.config.host}：任何能收到邮件的人都能注册并触发学校登录",
-            "    要限制就在 .env 里加：CSU_DK_ALLOWED_EMAILS=你的邮箱",
+            "⚠️  未设置 CSU_DK_ADMIN_PASSWORD：网页与 API 都无法登录。",
+            "    请在 .env 里配置：CSU_DK_ADMIN_PASSWORD=你的口令",
         ])
-        log_event("startup.open_registration", host=cfg.config.host)
+        log_event("startup.admin_password_missing")
 
     if report["key_created"]:
         print(f"[startup] 已生成加密密钥 {cfg.MASTER_KEY_PATH}", flush=True)

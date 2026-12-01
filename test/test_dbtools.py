@@ -1,6 +1,7 @@
 """数据库结构检查。"""
 from __future__ import annotations
 
+import os
 import re
 import sqlite3
 
@@ -9,9 +10,27 @@ import pytest
 from app import db, dbtools
 from app.crypto import encrypt_secret
 
-
-def without_credential_notices(schema: str) -> str:
-    return re.sub(r"CREATE TABLE IF NOT EXISTS credential_notices.*?;\s*", "", schema, flags=re.DOTALL)
+# 单机版已删除的三张表；旧库里可能残留，启动时不能因此报错。
+LEGACY_EXTRA_TABLES = """
+CREATE TABLE login_codes (
+  id INTEGER PRIMARY KEY,
+  email TEXT,
+  code_hash TEXT,
+  expires_at TEXT,
+  used INTEGER NOT NULL DEFAULT 0,
+  attempts INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE credential_notices (
+  id INTEGER PRIMARY KEY,
+  user_id INTEGER,
+  sent_at TEXT
+);
+CREATE TABLE schedule_notices (
+  id INTEGER PRIMARY KEY,
+  account_id INTEGER,
+  sent_at TEXT
+);
+"""
 
 
 def test_check_passes_on_current_structure():
@@ -33,7 +52,6 @@ def test_init_adds_new_columns_without_rebuilding(tmp_path):
         conn.execute("ALTER TABLE accounts DROP COLUMN not_before")
         conn.execute("ALTER TABLE accounts DROP COLUMN lx")
         conn.execute("ALTER TABLE verifications DROP COLUMN dklb")
-        conn.execute("DROP TABLE schedule_notices")
         conn.execute("INSERT INTO users (email, created_at) VALUES (?, ?)", ("preserved@example.com", "now"))
         assert db.missing_structure(db._reference_structure(), db._structure(conn))
 
@@ -147,7 +165,8 @@ def test_unique_username_trigger_allows_legacy_duplicates(tmp_path):
         conn.close()
 
 
-def test_missing_verifications_table_is_created(tmp_path):
+def test_missing_verifications_table_is_rejected(tmp_path):
+    """单机版不再自动补表：旧库缺 verifications 按结构不符拒绝，且不能先建表。"""
     old_schema = re.sub(r"CREATE TABLE IF NOT EXISTS verifications.*?;\s*", "",
                         db._SCHEMA, flags=re.DOTALL)
     old_schema = re.sub(r"CREATE INDEX IF NOT EXISTS idx_verifications_next[^;]*;", "", old_schema)
@@ -156,17 +175,21 @@ def test_missing_verifications_table_is_created(tmp_path):
     conn = sqlite3.connect(tmp_path / "legacy.db", isolation_level=None)
     try:
         conn.executescript(old_schema)
-        assert "verifications" not in db._structure(conn)
+        before = db._structure(conn)
+        assert "verifications" not in before
 
-        db._ensure_schema(conn)
+        with pytest.raises(RuntimeError) as error:
+            db._ensure_schema(conn)
 
-        assert "verifications" in db._structure(conn)
+        message = str(error.value)
+        assert "缺少 verifications" in message
+        assert "请删除旧数据库并重新启动" in message
+        assert db._structure(conn) == before
     finally:
         conn.close()
 
 
-def test_credential_notices_upgrade_preserves_existing_data(tmp_path):
-    old_schema = without_credential_notices(db._SCHEMA)
+def test_legacy_extra_tables_are_tolerated_and_data_preserved(tmp_path):
     moment = "2026-10-02T20:00:00"
     sealed = {name: encrypt_secret(value) for name, value in {
         "password_enc": "saved-password", "token": "saved-token", "casual": "saved-casual", "cookies": "[]",
@@ -174,7 +197,8 @@ def test_credential_notices_upgrade_preserves_existing_data(tmp_path):
     conn = sqlite3.connect(tmp_path / "legacy.db", isolation_level=None)
     try:
         conn.execute("PRAGMA foreign_keys = ON")
-        conn.executescript(old_schema)
+        conn.executescript(db._SCHEMA)
+        conn.executescript(LEGACY_EXTRA_TABLES)
         conn.execute("INSERT INTO users (id, email, created_at) VALUES (?, ?, ?)",
                      (4, "upgrade@example.com", moment))
         conn.execute(
@@ -192,15 +216,16 @@ def test_credential_notices_upgrade_preserves_existing_data(tmp_path):
                VALUES (?, ?, ?, ?, ?, ?)""",
             (12, moment, "schedule", "2026-10-02T20:00:30", 1, moment),
         )
+        expected = db._reference_structure()
         before = {table: conn.execute(f'SELECT * FROM "{table}" ORDER BY rowid').fetchall()
-                  for table in db._structure(conn)}
-        assert "credential_notices" not in before
+                  for table in expected}
+        assert {"login_codes", "credential_notices", "schedule_notices"} <= set(db._structure(conn))
 
         db._ensure_schema(conn)
         db._ensure_schema(conn)
 
-        assert db._structure(conn) == db._reference_structure()
-        assert conn.execute("SELECT * FROM credential_notices").fetchall() == []
+        assert db.missing_structure(expected, db._structure(conn)) == []
+        assert db.unexpected_structure(expected, db._structure(conn)) == []
         for table, rows in before.items():
             assert conn.execute(f'SELECT * FROM "{table}" ORDER BY rowid').fetchall() == rows, table
         assert conn.execute(
@@ -211,36 +236,41 @@ def test_credential_notices_upgrade_preserves_existing_data(tmp_path):
         conn.close()
 
 
-@pytest.mark.parametrize("notices_missing", [False, True])
-def test_missing_column_is_rejected(tmp_path, notices_missing):
+def test_missing_column_is_rejected(tmp_path):
     old_schema = re.sub(r",?\s*auth_error\s+TEXT NOT NULL DEFAULT ''", "", db._SCHEMA)
     old_schema = re.sub(r"CREATE INDEX IF NOT EXISTS idx_accounts_auth_error[^;]*;", "", old_schema)
-    if notices_missing:
-        old_schema = without_credential_notices(old_schema)
+    assert "auth_error" not in old_schema and "auth_error" in db._SCHEMA
 
     conn = sqlite3.connect(tmp_path / "legacy.db", isolation_level=None)
     try:
         conn.executescript(old_schema)
-        with pytest.raises(RuntimeError, match="请删除旧数据库并重新启动"):
+        before = db._structure(conn)
+        with pytest.raises(RuntimeError) as error:
             db._ensure_schema(conn)
-        assert ("credential_notices" not in db._structure(conn)) == notices_missing
+        message = str(error.value)
+        assert "accounts.auth_error" in message
+        assert "请删除旧数据库并重新启动" in message
+        assert db._structure(conn) == before
     finally:
         conn.close()
 
 
-@pytest.mark.parametrize("notices_missing", [False, True])
-def test_missing_core_table_is_rejected(tmp_path, notices_missing):
+def test_missing_core_table_is_rejected(tmp_path):
     old_schema = re.sub(r"CREATE TABLE IF NOT EXISTS records.*?;\s*", "",
                         db._SCHEMA, flags=re.DOTALL)
     old_schema = re.sub(r"CREATE INDEX IF NOT EXISTS idx_records_[^;]*;", "", old_schema)
-    if notices_missing:
-        old_schema = without_credential_notices(old_schema)
+    assert "records" not in old_schema and "records" in db._SCHEMA
+
     conn = sqlite3.connect(tmp_path / "broken.db", isolation_level=None)
     try:
         conn.executescript(old_schema)
-        with pytest.raises(RuntimeError, match="缺少 records"):
+        before = db._structure(conn)
+        with pytest.raises(RuntimeError) as error:
             db._ensure_schema(conn)
-        assert ("credential_notices" not in db._structure(conn)) == notices_missing
+        message = str(error.value)
+        assert "缺少 records" in message
+        assert "请删除旧数据库并重新启动" in message
+        assert db._structure(conn) == before
     finally:
         conn.close()
 
@@ -264,10 +294,13 @@ def test_db_check_command_reports_incompatible_database(tmp_path):
         cwd=project_root,
         capture_output=True,
         text=True,
+        # 继承系统环境（Windows 缺少 SYSTEMROOT 会连 socket 都初始化不了），
+        # 再覆盖数据目录，避免子进程读写真实数据。
         env={
+            **os.environ,
+            "CSU_DK_DATA_DIR": str(data_dir),
             "CSU_DK_TEST_DATA_DIR": str(data_dir),
             "CSU_DK_ENV_FILE": str(tmp_path / ".env.absent"),
-            "PATH": "/usr/bin:/bin",
         },
     )
 

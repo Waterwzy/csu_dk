@@ -1,4 +1,4 @@
-"""并发与多进程边界：验证码原子消费、配额不穿透、锁回收、调度租约。"""
+"""并发与多进程边界：账号配额、锁回收、调度租约、近期失败记录。"""
 from __future__ import annotations
 
 import threading
@@ -6,19 +6,13 @@ from datetime import timedelta
 
 import pytest
 
-from app import auth, db
 from app import config as cfg
+from app import db
 from app.checkin import relogin
 from app.clock import local_now, to_local_iso
 from app.crypto import encrypt_secret
 from app.errors import RateLimitError
 from app.locks import active_lock_count, lock_for
-
-
-def inject_code(email: str, code: str) -> None:
-    now = local_now(cfg.config.tz)
-    db.insert_login_code(email, auth.hash_login_code(email, code),
-                         to_local_iso(now + timedelta(minutes=10)), to_local_iso(now))
 
 
 def run_concurrently(count: int, fn):
@@ -37,112 +31,61 @@ def run_concurrently(count: int, fn):
     return results
 
 
-def test_captcha_is_consumed_atomically(monkeypatch):
-    from app.ratelimit import SlidingWindow
-
-    email = "atomic@example.com"
-    inject_code(email, "424242")
-    # 本用例只验证并发消费的原子性，因此放宽与测试无关的校验频率限制
-    monkeypatch.setitem(auth.limiters, "verify_ip", SlidingWindow(86_400_000, 100))
-
-    results = run_concurrently(8, lambda _i: auth.verify_login_code(email, "424242", "127.0.0.1", "concurrent"))
-    winners = [result for result in results if result.ok]
-    assert len(winners) == 1, f"应当只有一个请求成功，实际 {len(winners)} 个"
-
-    user = db.find_user_by_email(email)
-    sessions = db._all("SELECT token_hash FROM sessions WHERE user_id = ?", (user["id"],))
-    assert len(sessions) == 1, "并发成功一次也只该建一条会话"
-
-    losers = [result for result in results if not result.ok]
-    assert all(result.reason for result in losers)
+def add_account(user_id: int, username: str, moment: str) -> dict:
+    account = db.insert_account({
+        "user_id": user_id, "csu_username": username,
+        "password_enc": encrypt_secret("x"), "enabled": 1, "dkdz": "",
+        "created_at": moment, "updated_at": moment,
+    })
+    assert account is not None
+    return account
 
 
-def test_wrong_code_does_not_consume_and_counts_attempt():
-    email = "wrong-code@example.com"
-    inject_code(email, "111111")
-    auth.limiters["verify_ip"].reset()
+def test_recent_failures_are_filtered_by_user_and_status():
+    moment = to_local_iso(local_now(cfg.config.tz))
+    user_a = db.upsert_user("recent-failures-a@example.com", moment)
+    user_b = db.upsert_user("recent-failures-b@example.com", moment)
+    try:
+        account_a1 = add_account(user_a["id"], "977900001", moment)
+        account_a2 = add_account(user_a["id"], "977900002", moment)
+        account_b = add_account(user_b["id"], "977900003", moment)
+        db.add_record(account_a1["id"], moment, "schedule", "failed", "A1 失败")
+        db.add_record(account_a1["id"], moment, "schedule", "success", "A1 成功")
+        db.add_record(account_a2["id"], moment, "manual", "failed", "A2 失败")
+        db.add_record(account_a2["id"], moment, "schedule", "waiting", "A2 等待")
+        db.add_record(account_b["id"], moment, "schedule", "failed", "B 失败")
 
-    result = auth.verify_login_code(email, "222222", "127.0.0.1", "t")
-    assert not result.ok
-    row = db.latest_login_code(email)
-    assert row["used"] == 0 and row["attempts"] == 1     # 错码不消耗，只计一次尝试
+        rows = db.list_recent_failures(user_a["id"])
+        assert [row["message"] for row in rows] == ["A2 失败", "A1 失败"]
+        assert [row["csu_username"] for row in rows] == ["977900002", "977900001"]
+        assert all(row["status"] == "failed" for row in rows)
+        assert {row["account_id"] for row in rows} == {account_a1["id"], account_a2["id"]}
 
-
-def test_concurrent_code_requests_share_email_cooldown(monkeypatch):
-    email = "request-race@example.com"
-    sent = []
-    monkeypatch.setattr(auth, "send_login_code", lambda address, code: sent.append((address, code)) or {"sent": True})
-
-    def request(index):
-        try:
-            return auth.request_login_code(email, f"192.0.2.{index + 1}")
-        except RateLimitError:
-            return None
-
-    results = run_concurrently(6, request)
-    assert sum(result is not None for result in results) == 1
-    assert len(sent) == 1
-    assert db.count_recent_codes(email, "2000-01-01T00:00:00") == 1
-
-
-def test_consuming_code_does_not_reset_request_cooldown(monkeypatch):
-    email = "consumed-cooldown@example.com"
-    monkeypatch.setattr(auth, "send_login_code", lambda *_args: {"sent": True})
-    auth.request_login_code(email, "192.0.2.20")
-    row = db.latest_login_code(email)
-    assert db.consume_login_code(row["id"], auth.MAX_CODE_ATTEMPTS)
-
-    with pytest.raises(RateLimitError):
-        auth.request_login_code(email, "192.0.2.21")
-    assert db.count_recent_codes(email, "2000-01-01T00:00:00") == 1
+        other = db.list_recent_failures(user_b["id"])
+        assert [row["message"] for row in other] == ["B 失败"]
+        assert other[0]["csu_username"] == "977900003"
+    finally:
+        db.delete_user("recent-failures-a@example.com")
+        db.delete_user("recent-failures-b@example.com")
 
 
-def test_email_daily_quota_includes_used_codes(monkeypatch):
-    email = "daily-quota@example.com"
-    monkeypatch.setattr(cfg.config, "login_code_daily_max", 1)
-    now = local_now(cfg.config.tz)
-    code_id = db.insert_login_code(email, "used-hash", to_local_iso(now), to_local_iso(now - timedelta(hours=1)))
-    assert db.consume_login_code(code_id, auth.MAX_CODE_ATTEMPTS)
-    sent = []
-    monkeypatch.setattr(auth, "send_login_code", lambda *_args: sent.append(True))
+def test_recent_failures_respects_limit_and_default():
+    moment = to_local_iso(local_now(cfg.config.tz))
+    email = "recent-failures-limit@example.com"
+    user = db.upsert_user(email, moment)
+    try:
+        account = add_account(user["id"], "977900004", moment)
+        for index in range(22):
+            db.add_record(account["id"], moment, "schedule", "failed", f"失败 {index}")
 
-    with pytest.raises(RateLimitError, match="24 小时内最多请求 1 次"):
-        auth.request_login_code(email, "192.0.2.22")
-    assert sent == []
+        default_rows = db.list_recent_failures(user["id"])
+        assert len(default_rows) == 20 and default_rows[0]["message"] == "失败 21"
 
-
-def test_sending_code_does_not_hold_database_transaction(monkeypatch):
-    email = "mail-outside-transaction@example.com"
-    finished = threading.Event()
-
-    def send(*_args):
-        def read_database():
-            db.latest_code_request(email)
-            finished.set()
-
-        thread = threading.Thread(target=read_database, daemon=True)
-        thread.start()
-        assert finished.wait(2), "发信期间其他请求应能访问数据库"
-        thread.join(timeout=2)
-        return {"sent": True}
-
-    monkeypatch.setattr(auth, "send_login_code", send)
-    assert auth.request_login_code(email, "192.0.2.23") == {"sent": True}
-
-
-def test_failed_mail_does_not_consume_email_quota(monkeypatch):
-    email = "failed-mail-quota@example.com"
-
-    def fail(*_args):
-        raise RuntimeError("发送失败")
-
-    monkeypatch.setattr(auth, "send_login_code", fail)
-    with pytest.raises(RuntimeError, match="发送失败"):
-        auth.request_login_code(email, "192.0.2.24")
-    assert db.latest_code_request(email) is None
-
-    monkeypatch.setattr(auth, "send_login_code", lambda *_args: {"sent": True})
-    assert auth.request_login_code(email, "192.0.2.25") == {"sent": True}
+        assert [row["message"] for row in db.list_recent_failures(user["id"], limit=2)] == [
+            "失败 21", "失败 20"]
+        assert [row["message"] for row in db.list_recent_failures(user["id"], limit=1)] == ["失败 21"]
+    finally:
+        db.delete_user(email)
 
 
 def test_account_quota_cannot_be_exceeded_concurrently(monkeypatch):
@@ -220,7 +163,7 @@ def test_scheduler_lease_allows_only_one_owner():
 
 def test_schema_has_what_the_code_needs():
     structure = db._structure(db._conn)
-    for table in ("users", "accounts", "records", "sessions", "login_codes", "scheduler_lease"):
+    for table in ("users", "accounts", "records", "verifications", "sessions", "scheduler_lease"):
         assert table in structure, f"缺表：{table}"
     for column in ("auth_error", "password_enc", "cookies", "token_at"):
         assert column in structure["accounts"], f"accounts 缺列：{column}"

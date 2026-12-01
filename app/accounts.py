@@ -12,9 +12,8 @@ from .domain import AuthError, CheckinStatus, Trigger
 from .errors import AppError, BadRequestError
 from .locks import lock_for
 from .log import EnabledChangeSource, log_account_enabled_changed, log_event
-from .notifications import reset_not_before
 from .redaction import scrub_detail
-from .validate import not_before_error, parse_hm, parse_window
+from .validate import clear_conflicting_not_before, not_before_error, parse_hm, parse_window
 
 _USERNAME_BOUND_MESSAGE = "该学号已绑定至其他用户"
 _USERNAME_BOUND_DB_ERROR = "accounts.csu_username already bound"
@@ -182,9 +181,9 @@ def _save_changes(account: dict, fields: dict, source: EnabledChangeSource) -> N
     if not changes:
         return
     with db.transaction():
-        reset = reset_not_before(account, changes)
+        cleared = clear_conflicting_not_before(account, changes)
         db.update_account(account["id"], {**changes, "updated_at": _now_iso()})
-    if reset:
+    if cleared:
         log_event("account.not_before_reset", account_id=account["id"], not_before=account["not_before"])
     if "enabled" in changes:
         log_account_enabled_changed(user_id=account["user_id"], account_id=account["id"],

@@ -2,9 +2,10 @@
 from __future__ import annotations
 
 import pytest
+from conftest import login, login_ui
 from fastapi.testclient import TestClient
 
-from app import checkin, db
+from app import auth, checkin, db
 from app import config as cfg
 from app.clock import local_now, to_local_iso
 from app.crypto import decrypt_secret, encrypt_secret
@@ -13,8 +14,6 @@ from app.csu.zhxg import ZhxgError
 from app.errors import SecretDecryptError
 from app.main import app as fastapi_app
 from app.views import _account_window_state, account_status, today_result
-
-USER_EMAIL = "status-test@example.com"
 
 
 @pytest.mark.parametrize("last_status", [None, "waiting"])
@@ -38,8 +37,12 @@ STATUS_CASES = [
 _counter = iter(range(1, 1000))
 
 
+def _now_iso() -> str:
+    return to_local_iso(local_now(cfg.config.tz))
+
+
 def make_account(user_id: int, username: str | None = None, **overrides) -> dict:
-    now = to_local_iso(local_now(cfg.config.tz))
+    now = _now_iso()
     row = {
         "user_id": user_id, "csu_username": username or f"91{next(_counter):07d}", "password_enc": encrypt_secret("pw"),
         "enabled": 1, "dkdz": "升华8栋", "created_at": now, "updated_at": now,
@@ -50,22 +53,18 @@ def make_account(user_id: int, username: str | None = None, **overrides) -> dict
 
 @pytest.fixture()
 def user():
-    return db.upsert_user(USER_EMAIL, to_local_iso(local_now(cfg.config.tz)))
+    """单机版只有一个固定用户（local@localhost），账号继续按 user_id 归属它。
+
+    旧用例靠不同邮箱天然隔离；现在共用一个固定用户，按用例清空它的账号，
+    避免上一个用例留下的账号撞上配额或影响计数断言。
+    """
+    db.delete_user(auth.LOCAL_USER_EMAIL)
+    return auth.local_user()
 
 
 @pytest.fixture()
-def client():
+def client() -> TestClient:
     return TestClient(fastapi_app)
-
-
-def ui_login(client: TestClient, email: str) -> None:
-    from app import auth
-
-    auth.limiters["request_ip"].reset()
-    now = to_local_iso(local_now(cfg.config.tz))
-    db.upsert_user(email, now)
-    token = auth.create_session(db.find_user_by_email(email)["id"], "status-test")
-    client.cookies.set(auth.SESSION_COOKIE, token)
 
 
 @pytest.mark.parametrize(("kind", "text", "cls"), STATUS_CASES)
@@ -140,7 +139,7 @@ def test_status_survives_next_day(user):
 def test_toggle_does_not_change_status(client, user):
     account = make_account(user["id"])
     db.set_auth_error(account["id"], "locked")
-    ui_login(client, USER_EMAIL)
+    login_ui(client)
 
     response = client.post(f"/ui/accounts/{account['id']}/toggle")
     assert response.status_code == 200
@@ -156,7 +155,7 @@ def test_auth_success_clears_the_failure(client, user, monkeypatch):
     account = make_account(user["id"])
     db.set_auth_error(account["id"], "bad_credentials")
 
-    ui_login(client, USER_EMAIL)
+    login_ui(client)
     client.get("/ui/accounts")
     assert db.get_account_by_id(account["id"])["auth_error"] == "bad_credentials"
     monkeypatch.setattr("app.accounts.verify_login", lambda *_a, **_k: {
@@ -263,23 +262,6 @@ def test_failure_log_has_no_secrets(monkeypatch):
     assert "v1." not in str(fields) and "CASTGC" not in str(fields)
 
 
-def test_bad_credentials_notifies_once_per_failure(user, monkeypatch):
-    account = make_account(user["id"], username="999111916")
-    sent = []
-    monkeypatch.setattr("app.notifications.send_credential_invalid_notice",
-                        lambda email, username: sent.append((email, username)) or {"sent": True})
-
-    error = RuntimeError("学号或密码错误")
-    checkin.mark_auth_failure(account["id"], error, str(error))
-    checkin.mark_auth_failure(account["id"], error, str(error))
-
-    assert sent == [(USER_EMAIL, "999111916")]
-
-    db.set_auth_error(account["id"], "")
-    checkin.mark_auth_failure(account["id"], error, str(error))
-    assert sent == [(USER_EMAIL, "999111916"), (USER_EMAIL, "999111916")]
-
-
 def _stub_verify(monkeypatch):
     monkeypatch.setattr("app.accounts.verify_login", lambda *_a, **_k: {
         "session": {"token": "jwt", "casual": "c", "cookies": "[]"},
@@ -288,7 +270,6 @@ def _stub_verify(monkeypatch):
 
 def test_bad_credentials_disables_auto_checkin(user, monkeypatch):
     account = make_account(user["id"])
-    monkeypatch.setattr("app.notifications.send_credential_invalid_notice", lambda *_a: {"sent": True})
     events = []
     monkeypatch.setattr("app.log.log_event", lambda event, **fields: events.append((event, fields)))
 
@@ -304,9 +285,30 @@ def test_bad_credentials_disables_auto_checkin(user, monkeypatch):
     }]
 
 
+def test_bad_credentials_has_no_mail_or_notification_side_effects(user, monkeypatch):
+    """单机版删掉了邮件通知：密码错误只落状态并停用账号，不产生任何通知副作用。"""
+    account = make_account(user["id"])
+    events = []
+    monkeypatch.setattr("app.checkin.log_event", lambda event, **fields: events.append((event, fields)))
+    monkeypatch.setattr("app.log.log_event", lambda event, **fields: events.append((event, fields)))
+
+    checkin.mark_auth_failure(account["id"], RuntimeError("学号或密码错误"), "学号或密码错误")
+
+    row = db.get_account_by_id(account["id"])
+    assert (row["auth_error"], row["enabled"]) == ("bad_credentials", 0)
+    assert [event for event, _ in events] == ["checkin.auth_failed", "account.enabled_changed"], \
+        "密码错误只应记录认证失败与停用，不能再产生通知事件"
+
+    assert not hasattr(checkin, "send_credential_notice")
+    assert not hasattr(db, "queue_credential_notice")
+    assert not hasattr(db, "get_account_notification_target")
+    assert not hasattr(db, "queue_schedule_notice")
+    removed_tables = {"login_codes", "credential_notices", "schedule_notices"}
+    assert removed_tables.isdisjoint(db._structure(db._conn)), "通知相关的表必须已经删掉"
+
+
 def test_bad_credentials_leaves_an_already_disabled_account_alone(user, monkeypatch):
     account = make_account(user["id"], enabled=0)
-    monkeypatch.setattr("app.notifications.send_credential_invalid_notice", lambda *_a: {"sent": True})
     events = []
     monkeypatch.setattr("app.log.log_event", lambda event, **fields: events.append((event, fields)))
 
@@ -334,7 +336,7 @@ def test_reverifying_the_password_restores_auto_checkin(client, user, monkeypatc
     account = make_account(user["id"])
     db.set_auth_error(account["id"], "bad_credentials")
     db.update_account(account["id"], {"enabled": 0})
-    ui_login(client, USER_EMAIL)
+    login_ui(client)
     _stub_verify(monkeypatch)
 
     response = client.post("/ui/accounts", data={
@@ -352,7 +354,7 @@ def test_api_password_change_restores_auto_checkin(client, user, monkeypatch):
     account = make_account(user["id"])
     db.set_auth_error(account["id"], "bad_credentials")
     db.update_account(account["id"], {"enabled": 0})
-    ui_login(client, USER_EMAIL)
+    login(client)
     _stub_verify(monkeypatch)
 
     response = client.patch(f"/api/accounts/{account['id']}", json={"password": "new-password"})
@@ -362,9 +364,24 @@ def test_api_password_change_restores_auto_checkin(client, user, monkeypatch):
     assert (row["auth_error"], row["enabled"]) == ("", 1)
 
 
+def test_saved_password_verification_recovers_disabled_account(client, user, monkeypatch):
+    """用已保存密码重新验证成功：清除认证错误并恢复自动打卡。"""
+    account = make_account(user["id"])
+    db.set_auth_error(account["id"], "bad_credentials")
+    db.update_account(account["id"], {"enabled": 0})
+    login(client)
+    _stub_verify(monkeypatch)
+
+    response = client.post("/api/accounts", json={"csuUsername": account["csu_username"]})
+
+    assert response.status_code == 200, response.text
+    row = db.get_account_by_id(account["id"])
+    assert (row["auth_error"], row["enabled"]) == ("", 1)
+
+
 def test_editing_does_not_reenable_a_manually_disabled_account(client, user, monkeypatch):
     account = make_account(user["id"], enabled=0)
-    ui_login(client, USER_EMAIL)
+    login_ui(client)
     _stub_verify(monkeypatch)
 
     response = client.post("/ui/accounts", data={
@@ -376,23 +393,6 @@ def test_editing_does_not_reenable_a_manually_disabled_account(client, user, mon
     row = db.get_account_by_id(account["id"])
     assert row["auth_error"] == ""
     assert row["enabled"] == 0
-
-
-def test_credential_invalid_notice_failure_does_not_hide_account_failure(user, monkeypatch):
-    account = make_account(user["id"])
-
-    def fail(*_args):
-        raise RuntimeError("邮件服务不可用")
-
-    events = []
-    monkeypatch.setattr("app.notifications.send_credential_invalid_notice", fail)
-    monkeypatch.setattr("app.notifications.log_event",
-                        lambda event, **fields: events.append((event, fields)))
-
-    checkin.mark_auth_failure(account["id"], RuntimeError("学号或密码错误"), "学号或密码错误")
-
-    assert db.get_account_by_id(account["id"])["auth_error"] == "bad_credentials"
-    assert events[-1][0] == "account.credential_invalid_notify_failed"
 
 
 def test_checkin_stage_exception_does_not_flag_account(user, monkeypatch):
@@ -421,7 +421,7 @@ def test_checkin_stage_exception_does_not_flag_account(user, monkeypatch):
 def test_api_password_change_clears_failure(client, user, monkeypatch):
     account = make_account(user["id"])
     db.set_auth_error(account["id"], "bad_credentials")
-    ui_login(client, USER_EMAIL)
+    login(client)
 
     monkeypatch.setattr("app.accounts.verify_login", lambda *_a, **_k: {
         "location": {"canDk": True, "yxMc": "升华8栋"}, "address": "升华8栋",
@@ -439,7 +439,7 @@ def test_api_password_change_failure_keeps_saved_credentials(client, user, monke
     from app.errors import AppError
 
     account = make_account(user["id"])
-    ui_login(client, USER_EMAIL)
+    login(client)
 
     def reject(*_a, **_k):
         raise AppError("验证失败，未保存：学号或密码错误", status=400, expose=True)
@@ -457,7 +457,7 @@ def test_existing_account_candidate_password_failure_keeps_saved_credentials(cli
     from app.errors import AppError
 
     account = make_account(user["id"])
-    ui_login(client, USER_EMAIL)
+    login(client)
 
     def reject(*_a, **_k):
         raise AppError("验证失败，未保存：学号或密码错误", status=400, expose=True)
@@ -477,7 +477,7 @@ def test_existing_account_saved_password_failure_records_kind(client, user, monk
     from app.errors import AppError
 
     account = make_account(user["id"])
-    ui_login(client, USER_EMAIL)
+    login(client)
 
     def reject(*_a, **_k):
         raise AppError("验证失败，未保存：学号或密码错误", status=400, expose=True)
@@ -488,9 +488,12 @@ def test_existing_account_saved_password_failure_records_kind(client, user, monk
     assert db.get_account_by_id(account["id"])["auth_error"] == "bad_credentials"
 
 
-def test_other_user_cannot_add_same_student_id(client, user, monkeypatch):
-    account = make_account(user["id"], username="999222001")
-    ui_login(client, "other-status-test@example.com")
+def test_username_owned_by_another_user_is_rejected_after_verification(client, user, monkeypatch):
+    """单机版不再能切换用户，但学号仍全局唯一：历史/外部账号占用的学号验证后才报 409。"""
+    other = db.upsert_user("other-status-test@example.com", _now_iso())
+    account = make_account(other["id"], username="999222001")
+    login(client)
+    before = db.count_accounts(user["id"])
 
     verified = []
     monkeypatch.setattr("app.accounts.verify_login", lambda *_a, **_k: verified.append(True) or {
@@ -504,15 +507,15 @@ def test_other_user_cannot_add_same_student_id(client, user, monkeypatch):
     assert response.json()["error"] == "该学号已绑定至其他用户"
     assert verified == [True], "验证密码后才能暴露绑定状态"
 
-    # 原账号没被触碰，也没有新增第二条
+    # 原账号没被触碰，也没有为当前用户新增第二条
     assert decrypt_secret(db.get_account_by_id(account["id"])["password_enc"]) == "pw"
-    other = db.find_user_by_email("other-status-test@example.com")
-    assert db.count_accounts(other["id"]) == 0
+    assert db.count_accounts(user["id"]) == before
 
 
-def test_ui_form_shows_duplicate_message(client, user, monkeypatch):
-    account = make_account(user["id"], username="999222003")
-    ui_login(client, "ui-dup-test@example.com")
+def test_ui_form_shows_duplicate_message_for_bound_username(client, user, monkeypatch):
+    other = db.upsert_user("ui-dup-owner@example.com", _now_iso())
+    account = make_account(other["id"], username="999222003")
+    login_ui(client)
     monkeypatch.setattr("app.accounts.verify_login", lambda *_a, **_k: {
         "location": None, "address": None, "session": {}, "window": (None, None),
     })
@@ -524,10 +527,12 @@ def test_ui_form_shows_duplicate_message(client, user, monkeypatch):
 
 def test_database_rejects_duplicate_after_precheck_race(client, user, monkeypatch):
     account = make_account(user["id"], username="999222004")
-    ui_login(client, "race-status-test@example.com")
+    login(client)
     monkeypatch.setattr("app.accounts.verify_login", lambda *_a, **_k: {
         "location": None, "address": None, "session": {}, "window": (None, None),
     })
+    # 模拟预检查漏看已存在的行（TOCTOU），仍要由数据库唯一性兜底。
+    monkeypatch.setattr("app.db.get_account_by_username", lambda *_a, **_k: None)
     monkeypatch.setattr("app.db.account_username_taken", lambda _username: False)
 
     response = client.post("/api/accounts", json={
@@ -538,10 +543,12 @@ def test_database_rejects_duplicate_after_precheck_race(client, user, monkeypatc
     assert response.json()["error"] == "该学号已绑定至其他用户"
 
 
-def test_owner_can_still_edit_own_account(client, user, monkeypatch):
+def test_same_user_duplicate_username_updates_existing_account(client, user, monkeypatch):
+    """同一用户重复提交已存在学号走 update，不会新建账号，也不会丢新密码。"""
     account = make_account(user["id"], username="999222002")
     db.set_auth_error(account["id"], "bad_credentials")
-    ui_login(client, USER_EMAIL)
+    login(client)
+    before = db.count_accounts(user["id"])
 
     monkeypatch.setattr("app.accounts.verify_login", lambda *_a, **_k: {
         "location": {"canDk": True, "yxMc": "升华8栋"}, "address": "升华8栋",
@@ -556,6 +563,7 @@ def test_owner_can_still_edit_own_account(client, user, monkeypatch):
     saved = db.get_account_by_id(account["id"])
     assert saved["auth_error"] == ""
     assert decrypt_secret(saved["password_enc"]) == "new-pw"
+    assert db.count_accounts(user["id"]) == before
 
 
 def test_log_scrubs_secrets_inside_the_message(monkeypatch):

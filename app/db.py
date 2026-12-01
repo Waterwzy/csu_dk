@@ -42,7 +42,9 @@ def transaction() -> Iterator[None]:
 
 
 _SCHEMA = (pathlib.Path(__file__).with_name("schema.sql")).read_text()
-_ADDITIVE_TABLES = frozenset({"verifications", "credential_notices", "schedule_notices"})
+# 旧版本相对单机版多出来的表（登录验证码、邮件通知）已不再创建；
+# 旧库里残留的表不影响启动（结构核对只检查“期望的表/列”）。
+_ADDITIVE_TABLES = frozenset()
 # 允许自动迁移的字段及其定义；键同时充当白名单。
 _ADDITIVE_COLUMN_DDL = {
     ("accounts", "checkin_start"): "TEXT",
@@ -195,51 +197,6 @@ def touch_user_login(user_id: int, moment: str) -> None:
     _exec("UPDATE users SET last_login_at = ? WHERE id = ?", (moment, user_id))
 
 
-def insert_login_code(email: str, code_hash: str, expires_at: str, created_at: str) -> int:
-    cursor = _exec(
-        "INSERT INTO login_codes (email, code_hash, expires_at, created_at) VALUES (?, ?, ?, ?)",
-        (email, code_hash, expires_at, created_at),
-    )
-    return int(cursor.lastrowid)
-
-
-def delete_login_code(code_id: int) -> bool:
-    return _exec("DELETE FROM login_codes WHERE id = ?", (code_id,)).rowcount > 0
-
-
-def purge_codes_older_than(cutoff_iso: str) -> int:
-    """验证码历史用于计算每日限额。"""
-    return _exec("DELETE FROM login_codes WHERE created_at <= ?", (cutoff_iso,)).rowcount
-
-
-def count_recent_codes(email: str, since_iso: str) -> int:
-    row = _one(
-        "SELECT COUNT(*) AS count FROM login_codes WHERE email = ? AND created_at >= ?",
-        (email, since_iso),
-    )
-    return int(row["count"]) if row else 0
-
-
-def latest_login_code(email: str) -> dict | None:
-    return _one("SELECT * FROM login_codes WHERE email = ? AND used = 0 ORDER BY id DESC LIMIT 1", (email,))
-
-
-def latest_code_request(email: str) -> dict | None:
-    return _one("SELECT created_at FROM login_codes WHERE email = ? ORDER BY id DESC LIMIT 1", (email,))
-
-
-def bump_code_attempts(code_id: int) -> None:
-    _exec("UPDATE login_codes SET attempts = attempts + 1 WHERE id = ?", (code_id,))
-
-
-def consume_login_code(code_id: int, max_attempts: int) -> bool:
-    """原子消费未使用且未超次数的验证码。"""
-    return _exec(
-        "UPDATE login_codes SET used = 1 WHERE id = ? AND used = 0 AND attempts < ?",
-        (code_id, max_attempts),
-    ).rowcount == 1
-
-
 def insert_session(token_hash: str, user_id: int, created_at: str, expires_at: str, user_agent: str = "") -> None:
     _exec(
         "INSERT INTO sessions (token_hash, user_id, created_at, expires_at, user_agent) VALUES (?, ?, ?, ?, ?)",
@@ -318,29 +275,6 @@ def clear_verifications() -> int:
     return _exec("DELETE FROM verifications").rowcount
 
 
-def queue_credential_notice(account_id: int, next_at: str) -> None:
-    _exec("""INSERT INTO credential_notices (account_id, next_at) VALUES (?, ?)
-             ON CONFLICT(account_id) DO NOTHING""", (account_id, next_at))
-
-
-def get_credential_notice(account_id: int) -> dict | None:
-    return _one("SELECT * FROM credential_notices WHERE account_id = ?", (account_id,))
-
-
-def due_credential_notices(now: str, max_attempts: int, limit: int) -> list[dict]:
-    return _all("""SELECT * FROM credential_notices WHERE next_at <= ? AND attempts < ?
-                   ORDER BY next_at, account_id LIMIT ?""", (now, max_attempts, limit))
-
-
-def attempt_credential_notice(account_id: int, next_at: str) -> None:
-    _exec("UPDATE credential_notices SET attempts = attempts + 1, next_at = ? WHERE account_id = ?",
-          (next_at, account_id))
-
-
-def delete_credential_notice(account_id: int) -> None:
-    _exec("DELETE FROM credential_notices WHERE account_id = ?", (account_id,))
-
-
 def count_accounts(user_id: int) -> int:
     row = _one("SELECT COUNT(*) AS count FROM accounts WHERE user_id = ?", (user_id,))
     return int(row["count"]) if row else 0
@@ -387,15 +321,6 @@ def get_account_by_id(account_id: int) -> dict | None:
     return _open(_one("SELECT * FROM accounts WHERE id = ?", (account_id,)))
 
 
-def get_account_notification_target(account_id: int) -> dict | None:
-    return _one(
-        """SELECT a.csu_username, a.auth_error, a.enabled, a.user_id, u.email
-           FROM accounts a JOIN users u ON u.id = a.user_id
-           WHERE a.id = ?""",
-        (account_id,),
-    )
-
-
 def get_account_by_username(user_id: int, csu_username: str) -> dict | None:
     return _open(_one("SELECT * FROM accounts WHERE user_id = ? AND csu_username = ?", (user_id, csu_username)))
 
@@ -414,8 +339,6 @@ def set_auth_error(account_id: int, kind: AuthError | str) -> bool:
                 WHERE id = ?""",
             (kind, now_iso(), account_id),
         )
-        if kind != AuthError.BAD_CREDENTIALS:
-            delete_credential_notice(account_id)
     return cursor.rowcount > 0
 
 
@@ -447,8 +370,6 @@ def update_account(account_id: int, fields: dict) -> None:
     params["id"] = account_id
     with transaction():
         _exec(f"UPDATE accounts SET {assignments} WHERE id = :id", params)
-        if "auth_error" in fields and fields["auth_error"] != AuthError.BAD_CREDENTIALS:
-            delete_credential_notice(account_id)
 
 
 def delete_account(user_id: int, account_id: int) -> bool:
@@ -508,32 +429,17 @@ def list_records_in_window(account_id: int, trigger: str, start: str, end: str, 
                    ORDER BY id DESC LIMIT ?""", (account_id, trigger, start, end, exclude_waiting, limit))
 
 
+def list_recent_failures(user_id: int, limit: int = 20) -> list[dict]:
+    """dashboard 用：当前用户所有账号最近的失败记录（含学号，便于定位）。"""
+    return _all(
+        """SELECT r.*, a.csu_username FROM records r
+           JOIN accounts a ON a.id = r.account_id
+           WHERE a.user_id = ? AND r.status = 'failed'
+           ORDER BY r.id DESC LIMIT ?""",
+        (user_id, limit),
+    )
+
+
 def delete_user(email: str) -> None:
     """级联删掉用户及其账号/会话/记录（e2e 收尾用）。"""
     _exec("DELETE FROM users WHERE email = ?", (email,))
-
-
-def queue_schedule_notice(account_id: int, not_before: str, start: str, end: str) -> None:
-    _exec("""INSERT INTO schedule_notices (account_id, not_before, checkin_start, checkin_end, next_at)
-             VALUES (?, ?, ?, ?, ?) ON CONFLICT(account_id) DO UPDATE SET
-             not_before=excluded.not_before, checkin_start=excluded.checkin_start,
-             checkin_end=excluded.checkin_end, attempts=0, next_at=excluded.next_at""",
-          (account_id, not_before, start, end, now_iso()))
-
-
-def due_schedule_notices(now: str, max_attempts: int, limit: int) -> list[dict]:
-    return _all("""SELECT * FROM schedule_notices WHERE next_at <= ? OR attempts >= ?
-                   ORDER BY next_at, account_id LIMIT ?""", (now, max_attempts, limit))
-
-
-def get_schedule_notice(account_id: int) -> dict | None:
-    return _one("SELECT * FROM schedule_notices WHERE account_id = ?", (account_id,))
-
-
-def attempt_schedule_notice(account_id: int, next_at: str) -> None:
-    _exec("UPDATE schedule_notices SET attempts = attempts + 1, next_at = ? WHERE account_id = ?",
-          (next_at, account_id))
-
-
-def delete_schedule_notice(account_id: int) -> None:
-    _exec("DELETE FROM schedule_notices WHERE account_id = ?", (account_id,))

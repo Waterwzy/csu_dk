@@ -163,7 +163,8 @@ def test_new_account_validates_learned_window(saved, monkeypatch):
 
 
 @pytest.mark.parametrize('window', ['18:00-20:00', '22:00-23:30'])
-def test_school_change_resets_preference_and_queues_notice(saved, window):
+def test_school_change_resets_conflicting_preference(saved, window):
+    """学校时段变化后，超出新时段的 not_before 被清空（单机版不再发邮件通知）。"""
     user, account = saved
     accounts.update(user, account['id'], {'notBefore': '21:00'})
     account = db.get_account_by_id(account['id'])
@@ -174,10 +175,9 @@ def test_school_change_resets_preference_and_queues_notice(saved, window):
     start, end = window.split('-')
     assert saved_row['checkin_start'] == start
     assert saved_row['checkin_end'] == end
-    task = db.get_schedule_notice(account['id'])
-    assert (task['not_before'], task['checkin_start'], task['checkin_end']) == ('21:00', start, end)
+    # 再保存一次相同的学校时段：窗口没变，不应再次触发清空日志。
     checkin._save_checkin_window(account, {'kdk': False, 'bkyy': '不在打卡时间', 'dksjfw': window})
-    assert db.get_schedule_notice(account['id']) == task
+    assert db.get_account_by_id(account['id'])['not_before'] is None
 
 
 def test_password_verification_can_reset_conflicting_saved_preference(saved, monkeypatch):
@@ -189,10 +189,9 @@ def test_password_verification_can_reset_conflicting_saved_preference(saved, mon
     })
     accounts.update(user, account['id'], {'password': 'new-password'})
     assert db.get_account_by_id(account['id'])['not_before'] is None
-    assert db.get_schedule_notice(account['id'])['not_before'] == '21:00'
 
 
-def test_reset_and_notice_roll_back_together(saved, monkeypatch):
+def test_reset_rolls_back_with_update(saved, monkeypatch):
     user, account = saved
     accounts.update(user, account['id'], {'notBefore': '21:00'})
     account = db.get_account_by_id(account['id'])
@@ -200,110 +199,42 @@ def test_reset_and_notice_roll_back_together(saved, monkeypatch):
     with pytest.raises(RuntimeError, match='write failed'):
         checkin._save_checkin_window(account, {'kdk': False, 'bkyy': '不在打卡时间', 'dksjfw': '18:00-20:00'})
     assert db.get_account_by_id(account['id'])['not_before'] == '21:00'
-    assert db.get_schedule_notice(account['id']) is None
-    assert account['checkin_end'] == '23:30'
+    assert db.get_account_by_id(account['id'])['checkin_end'] == '23:30'
 
 
-def test_schedule_notice_retries_and_preserves_new_user_setting(saved, monkeypatch):
-    from datetime import timedelta
-    from unittest.mock import Mock
+def test_clear_conflicting_not_before_clears_only_conflicting_value():
+    from app.validate import clear_conflicting_not_before
 
-    from app import notifications
-    from app.clock import local_now
-
-    user, account = saved
-    db.queue_schedule_notice(account['id'], '21:00', '18:00', '20:00')
-    now = local_now(cfg.config.tz)
-    monkeypatch.setattr(notifications, 'local_now', lambda _: now)
-    monkeypatch.setattr(notifications, 'mailer_enabled', lambda: True)
-    sender = Mock(side_effect=[RuntimeError('unavailable'), {'sent': True}])
-    monkeypatch.setattr(notifications, 'send_schedule_reset_notice', sender)
-    notifications.retry_schedule_notices()
-    assert db.get_schedule_notice(account['id'])['attempts'] == 1
-    notifications.retry_schedule_notices()
-    assert sender.call_count == 1
-    accounts.update(user, account['id'], {'notBefore': '22:00'})
-    now += timedelta(seconds=notifications.NOTICE_RETRY_SECONDS)
-    notifications.retry_schedule_notices()
-    assert sender.call_count == 2
-    assert db.get_schedule_notice(account['id']) is None
-    assert db.get_account_by_id(account['id'])['not_before'] == '22:00'
+    account = {"not_before": "21:00", "checkin_start": "20:00", "checkin_end": "23:30"}
+    fields = {"checkin_start": "18:00", "checkin_end": "20:00"}
+    assert clear_conflicting_not_before(account, fields) is True
+    assert fields["not_before"] is None, "冲突的 not_before 必须就地清空"
+    assert account["not_before"] == "21:00", "不得改动传入的账号快照"
 
 
-@pytest.mark.parametrize("raises", [False, True])
-def test_schedule_notice_stops_after_three_attempts(saved, monkeypatch, raises):
-    from datetime import timedelta
-    from unittest.mock import Mock
+def test_clear_conflicting_not_before_keeps_valid_value():
+    from app.validate import clear_conflicting_not_before
 
-    from app import notifications
-    from app.clock import local_now
-
-    _, account = saved
-    db.queue_schedule_notice(account['id'], '21:00', '18:00', '20:00')
-    now = local_now(cfg.config.tz)
-    monkeypatch.setattr(notifications, 'local_now', lambda _: now)
-    monkeypatch.setattr(notifications, 'mailer_enabled', lambda: True)
-    sender = Mock(side_effect=RuntimeError('unavailable')) if raises else Mock(return_value={'sent': False})
-    events = []
-    monkeypatch.setattr(notifications, 'log_event', lambda event, **fields: events.append((event, fields)))
-    monkeypatch.setattr(notifications, 'send_schedule_reset_notice', sender)
-    for _ in range(5):
-        notifications.retry_schedule_notices()
-        now += timedelta(seconds=notifications.NOTICE_RETRY_SECONDS)
-    assert sender.call_count == 3
-    assert db.get_schedule_notice(account['id']) is None
-    assert ('account.schedule_notify_abandoned',
-            {'level': 'warning', 'account_id': account['id'], 'attempt': 3}) in events
+    account = {"not_before": "21:00", "checkin_start": "20:00", "checkin_end": "23:30"}
+    fields = {"checkin_start": "20:30", "checkin_end": "23:00"}
+    assert clear_conflicting_not_before(account, fields) is False
+    assert "not_before" not in fields
 
 
-def test_schedule_mail_has_no_frame_and_only_username_tail(monkeypatch):
-    from app import mailer
+def test_clear_conflicting_not_before_ignores_explicit_not_before():
+    from app.validate import clear_conflicting_not_before
 
-    sent = []
-    monkeypatch.setattr(mailer, 'mailer_enabled', lambda: True)
-    monkeypatch.setattr(mailer, '_send', lambda *args: sent.append(args) or {'sent': True, 'id': 'test'})
-    mailer.send_schedule_reset_notice('test@example.com', '1234567890', '21:00', '18:00', '20:00')
-    _, subject, body = sent[0]
-    assert subject == '【妙妙道具】打卡时间已调整'
-    assert '7890' in body and '1234567890' not in body
-    assert '18:00–20:00' in body and '不早于 21:00' in body
-    assert '系统已清空该设置，恢复默认调度' in body
-    assert 'border' not in body and 'mail/base' not in body
+    account = {"not_before": "21:00", "checkin_start": "20:00", "checkin_end": "23:30"}
+    # 用户显式改 notBefore 时由调用方校验，这里不应悄悄清空。
+    fields = {"not_before": "22:00", "checkin_start": "18:00", "checkin_end": "20:00"}
+    assert clear_conflicting_not_before(account, fields) is False
+    assert fields["not_before"] == "22:00"
 
 
-def test_disabled_mail_preserves_task_until_enabled(saved, monkeypatch):
-    from unittest.mock import Mock
+def test_clear_conflicting_not_before_ignores_unrelated_fields():
+    from app.validate import clear_conflicting_not_before
 
-    from app import notifications
-
-    _, account = saved
-    db.queue_schedule_notice(account['id'], '21:00', '18:00', '20:00')
-    task = db.get_schedule_notice(account['id'])
-    sender = Mock(return_value={'sent': True})
-    monkeypatch.setattr(notifications, 'send_schedule_reset_notice', sender)
-    monkeypatch.setattr(notifications, 'mailer_enabled', lambda: False)
-    for _ in range(5):
-        notifications.retry_schedule_notices()
-    sender.assert_not_called()
-    assert db.get_schedule_notice(account['id']) == task
-    monkeypatch.setattr(notifications, 'mailer_enabled', lambda: True)
-    notifications.retry_schedule_notices()
-    sender.assert_called_once()
-    assert db.get_schedule_notice(account['id']) is None
-
-
-def test_exhausted_task_is_cleaned_without_sending(saved, monkeypatch):
-    from unittest.mock import Mock
-
-    from app import notifications
-
-    _, account = saved
-    db.queue_schedule_notice(account['id'], '21:00', '18:00', '20:00')
-    for _ in range(3):
-        db.attempt_schedule_notice(account['id'], '2099-01-01T00:00:00')
-    sender = Mock()
-    monkeypatch.setattr(notifications, 'send_schedule_reset_notice', sender)
-    monkeypatch.setattr(notifications, 'mailer_enabled', lambda: True)
-    notifications.retry_schedule_notices()
-    sender.assert_not_called()
-    assert db.get_schedule_notice(account['id']) is None
+    account = {"not_before": "21:00", "checkin_start": "20:00", "checkin_end": "23:30"}
+    fields = {"enabled": True}
+    assert clear_conflicting_not_before(account, fields) is False
+    assert "not_before" not in fields

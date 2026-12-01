@@ -2,8 +2,9 @@
 from __future__ import annotations
 
 import json
-from datetime import timedelta
 
+import pytest
+from conftest import login
 from fastapi.testclient import TestClient
 
 from app import auth, checkin, db
@@ -46,16 +47,20 @@ def user() -> dict:
                           to_local_iso(local_now(cfg.config.tz)))
 
 
-def api_client(email: str, **client_options) -> TestClient:
-    for limiter in auth.limiters.values():
-        limiter.reset()
-    now = local_now(cfg.config.tz)
-    db.insert_login_code(email, auth.hash_login_code(email, "424242"),
-                         to_local_iso(now + timedelta(minutes=10)), to_local_iso(now))
+def api_client(**client_options) -> TestClient:
     client = TestClient(app, **client_options)
-    response = client.post("/api/auth/verify", json={"email": email, "code": "424242"})
-    assert response.status_code == 200, response.text
+    login(client)
     return client
+
+
+@pytest.fixture()
+def local_accounts():
+    """单机版账号全挂在固定用户下：测试结束清理，避免影响其他用例的配额与页面。"""
+    owner = auth.local_user()
+    created: list[int] = []
+    yield owner, created
+    for account_id in created:
+        db.delete_account(owner["id"], account_id)
 
 
 class FakeClient:
@@ -166,8 +171,9 @@ def test_api_probe_failure_response_is_scrubbed(monkeypatch):
         raise RuntimeError(f"学号或密码有误（{SECRET}）")
 
     monkeypatch.setattr("app.accounts.verify_login", reject)
-    owner = user()
-    client = api_client(owner["email"])
+    # 单机版所有账号都挂在固定用户下，放宽配额避免与其他用例的账号累加冲突。
+    monkeypatch.setattr(cfg.config, "max_accounts_per_user", 100)
+    client = api_client()
     response = client.post("/api/accounts", json={"csuUsername": "977600001", "password": "x"})
 
     assert response.status_code == 400
@@ -175,15 +181,16 @@ def test_api_probe_failure_response_is_scrubbed(monkeypatch):
     assert_no_leak(response.text)
 
 
-def test_classification_uses_raw_text_while_response_is_scrubbed(monkeypatch):
-    owner = user()
+def test_classification_uses_raw_text_while_response_is_scrubbed(monkeypatch, local_accounts):
+    owner, created = local_accounts
     account = make_account(owner["id"])
+    created.append(account["id"])
 
     def reject(*_a, **_k):
         raise RuntimeError('认证失败 {"pwd": "密码错误"}')
 
     monkeypatch.setattr("app.accounts.verify_login", reject)
-    client = api_client(owner["email"])
+    client = api_client()
     response = client.post("/api/accounts", json={"csuUsername": account["csu_username"]})
 
     assert response.status_code == 400
@@ -191,12 +198,13 @@ def test_classification_uses_raw_text_while_response_is_scrubbed(monkeypatch):
     assert db.get_account_by_id(account["id"])["auth_error"] == "bad_credentials"
 
 
-def test_read_side_scrubs_old_records_and_last_message():
-    owner = user()
+def test_read_side_scrubs_old_records_and_last_message(local_accounts):
+    owner, created = local_accounts
     now = to_local_iso(local_now(cfg.config.tz))
     account = make_account(owner["id"], last_message=f"打卡失败：{SECRET}")
+    created.append(account["id"])
     db.add_record(account["id"], now, "schedule", "failed", f"提交失败：{SECRET}")
-    client = api_client(owner["email"])
+    client = api_client()
 
     mine = next(item for item in client.get("/api/accounts").json()["accounts"]
                 if item["id"] == account["id"])
@@ -231,7 +239,7 @@ def test_unexpected_error_log_is_scrubbed(monkeypatch):
         raise RuntimeError(f"内部故障 {SECRET}")
 
     monkeypatch.setattr("app.main.db.list_accounts", boom)
-    client = api_client(user()["email"], raise_server_exceptions=False)
+    client = api_client(raise_server_exceptions=False)
     response = client.get("/api/accounts")
 
     assert response.status_code == 500

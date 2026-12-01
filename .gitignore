@@ -8,6 +8,7 @@ __pycache__/
 # 本地配置与数据
 .env
 /data/
+/logs/
 *.db
 *.db-wal
 *.db-shm

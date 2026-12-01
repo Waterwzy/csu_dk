@@ -1,0 +1,19 @@
+<section class="card" id="failures-card" hx-get="/ui/failures" hx-trigger="every 30s" hx-swap="outerHTML">
+  <h2>最近失败记录 <span class="muted">系统每 5 分钟自动重试，直到成功或离开学校打卡时段</span></h2>
+  <div class="table-wrap">
+    <table id="failures">
+      <thead><tr><th>时间</th><th>学号</th><th>说明</th></tr></thead>
+      <tbody>
+      {% for failure in failures %}
+        <tr>
+          <td class="mono"><span class="ts-full">{{ fmt_full(failure.run_at) }}</span><span class="ts-short">{{ fmt(failure.run_at) }}</span></td>
+          <td class="mono">{{ failure.csu_username }}</td>
+          <td>{{ failure.message or '' }}</td>
+        </tr>
+      {% else %}
+        <tr><td colspan="3" class="muted">最近没有失败记录</td></tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</section>

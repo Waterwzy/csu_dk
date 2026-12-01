@@ -25,12 +25,11 @@ from .clock import local_now, parse_local, to_local_iso
 from .domain import DAY_SETTLED, Trigger
 from .errors import AppError
 from .log import log_event
-from .notifications import retry_credential_notices, retry_schedule_notices
 from .redaction import scrub_detail
 from .validate import account_checkin_window, before_account_start, to_minutes
 
-MAX_ATTEMPTS_PER_DAY = 3
-RETRY_INTERVAL_MINUTES = 10
+# 没打上卡时每 5 分钟自动重试一次，直到学校打卡时段结束。
+RETRY_INTERVAL_MINUTES = 5
 # 每轮最多尝试刷新的账号数。
 REFRESH_ATTEMPTS_PER_TICK = 3
 
@@ -95,11 +94,6 @@ def _ready(account: dict, now: datetime, force: bool = False) -> bool:
     if _done_in_window(account, start, end):
         return False
     start, end = max(start, acct_start), min(end, acct_end)
-    attempts = db.list_records_in_window(account["id"], Trigger.SCHEDULE,
-                                         to_local_iso(start), to_local_iso(end),
-                                         MAX_ATTEMPTS_PER_DAY, exclude_waiting=True)
-    if len(attempts) >= MAX_ATTEMPTS_PER_DAY:
-        return False
     recent = db.list_records_in_window(account["id"], Trigger.SCHEDULE,
                                       to_local_iso(start), to_local_iso(end), 1)
     if recent and now - parse_local(recent[0]["run_at"]) < timedelta(minutes=RETRY_INTERVAL_MINUTES):
@@ -185,13 +179,12 @@ def maintenance() -> None:
         return
 
     try:
-        codes = db.purge_codes_older_than(to_local_iso(now - timedelta(days=1)))
         sessions = db.purge_expired_sessions(to_local_iso(now))
         records = db.purge_old_records(to_local_iso(now - timedelta(days=cfg.config.record_retention_days)))
         verifications = db.purge_verifications(to_local_iso(now - timedelta(days=1)))
         sweep_login_state()
-        if codes or sessions or records or verifications:
-            log_event("maintenance.purged", codes=codes, sessions=sessions, records=records,
+        if sessions or records or verifications:
+            log_event("maintenance.purged", sessions=sessions, records=records,
                       verifications=verifications)
     except Exception as error:  # noqa: BLE001 - 清理失败只记日志，不能拖垮调度线程
         print(f"[maintenance] 清理失败：{error}", flush=True)
@@ -220,8 +213,6 @@ def tick() -> None:
         run_batch()
     else:
         refresh_logins()
-    retry_credential_notices()
-    retry_schedule_notices()
 
 
 def start_scheduler() -> BackgroundScheduler | None:

@@ -75,6 +75,20 @@ def account_window_state(account: dict, time: str, checkin_start: str) -> str:
     return "inside"
 
 
+def clear_conflicting_not_before(account: dict, fields: dict) -> bool:
+    """学校时段变化导致 not_before 越界时，就地清空（返回是否发生清空）。
+
+    fields 会被原地修改（not_before=None），调用方随后与其余字段一起落库。
+    """
+    if "not_before" in fields or not {"checkin_start", "checkin_end"} & fields.keys():
+        return False
+    updated = {**account, **fields}
+    if not not_before_error(updated):
+        return False
+    fields["not_before"] = None
+    return True
+
+
 def not_before_error(account: dict) -> str:
     window = account_checkin_window(account)
     value = account.get("not_before")

@@ -4,7 +4,7 @@
 <header>
   <h1>妙妙道具</h1>
   <div class="status">
-    <span id="who-email">{{ email }}</span>
+    <span id="who-email">本机用户</span>
     <button type="button" class="plain" hx-post="/ui/logout" hx-swap="none">登出</button>
     <a href="#donate-modal" class="plain-link">捐赠</a>
   </div>
@@ -23,7 +23,7 @@
       <img src="/static/donate-light.webp" alt="捐赠作者" width="200" height="200" loading="lazy">
     </picture>
     <div class="donate-note">
-      <p>请使用微信扫码，捐赠会用于服务器和邮件通知等费用，你不会获得任何额外服务。</p>
+      <p>请使用微信扫码，捐赠会用于服务器等费用，你不会获得任何额外服务。</p>
       <p>如希望在<a href="/donate">捐赠名单</a>中留下你的名字，请备注。</p>
     </div>
   </div>
@@ -33,6 +33,7 @@
 
 {% include "partials/form.html" %}
 {% include "partials/accounts.html" %}
+{% include "partials/failures.html" %}
 {% include "partials/records.html" %}
 
 {% endblock %}

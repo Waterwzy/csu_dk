@@ -26,10 +26,9 @@ from .errors import (
 )
 from .locks import lock_for
 from .log import log_account_enabled_changed, log_event
-from .notifications import reset_not_before, send_credential_notice
 from .ratelimit import FailureCooldown, SlidingWindow
 from .redaction import scrub_detail
-from .validate import account_checkin_window, before_account_start, parse_window
+from .validate import account_checkin_window, before_account_start, clear_conflicting_not_before, parse_window
 
 _login_paused_until = 0.0
 _cas_gate = threading.Semaphore(cfg.config.cas_concurrency)
@@ -327,19 +326,15 @@ def _disable_broken_credentials(account_id: int, target: dict) -> None:
 
 
 def mark_auth_failure(account_id: int, error: Exception, message: str) -> AuthError | None:
-    """记录账号认证故障。"""
+    """记录账号认证故障；密码错误时自动停用账号（单机版只落状态，不发邮件）。"""
     kind = _failure_kind(error, message)
     if kind:
-        with db.transaction():
-            target = db.get_account_notification_target(account_id)
-            db.set_auth_error(account_id, kind)
-            if kind == AuthError.BAD_CREDENTIALS and target and target["auth_error"] != kind:
-                db.queue_credential_notice(account_id, to_local_iso(local_now(cfg.config.tz)))
+        db.set_auth_error(account_id, kind)
         log_event("checkin.auth_failed", account_id=account_id, kind=kind,
                   detail=scrub_detail(message))
+        target = db.get_account_by_id(account_id)
         if kind == AuthError.BAD_CREDENTIALS and target:
             _disable_broken_credentials(account_id, target)
-            send_credential_notice(account_id)
     return kind
 
 
@@ -825,9 +820,9 @@ def _save_checkin_window(account: dict, data: dict) -> None:
     start, end = window
     fields = {"checkin_start": start, "checkin_end": end}
     with db.transaction():
-        reset = reset_not_before(account, fields)
+        cleared = clear_conflicting_not_before(account, fields)
         db.update_account(account["id"], fields)
-    if reset:
+    if cleared:
         log_event("account.not_before_reset", account_id=account["id"], not_before=account["not_before"])
     account.update(fields)
 

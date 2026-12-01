@@ -2,9 +2,9 @@
 from __future__ import annotations
 
 import itertools
-from datetime import timedelta
 
 import pytest
+from conftest import ADMIN_PASSWORD, login
 from fastapi.testclient import TestClient
 
 from app import auth, checkin, db
@@ -17,33 +17,15 @@ from app.ratelimit import SlidingWindow
 
 @pytest.fixture()
 def client():
-    for limiter in auth.limiters.values():
-        limiter.reset()
     return TestClient(app)
-
-
-def inject_code(email: str, code: str, minutes: int = 10) -> None:
-    now = local_now(cfg.config.tz)
-    db.insert_login_code(
-        email,
-        auth.hash_login_code(email, code),
-        to_local_iso(now + timedelta(minutes=minutes)),
-        to_local_iso(now),
-    )
-
-
-def login(client: TestClient, email: str) -> None:
-    inject_code(email, "424242")
-    response = client.post("/api/auth/verify", json={"email": email, "code": "424242"})
-    assert response.status_code == 200, response.text
 
 
 def test_health(client):
     body = client.get("/api/health").json()
     assert body["ok"] is True
     assert body["checkinStart"] == "18:00"
-    assert body["mail"] is False
-    assert body["outboundExits"] == {"healthy": 2, "total": 2}
+    assert "mail" not in body
+    assert body["outboundExits"] == {"healthy": 1, "total": 1}
 
 
 def test_requires_login(client):
@@ -51,44 +33,51 @@ def test_requires_login(client):
     assert client.get("/api/auth/me").status_code == 401
 
 
-def test_invalid_email_is_400_not_500(client):
-    response = client.post("/api/auth/verify", json={"email": "not-an-email", "code": "123456"})
-    assert response.status_code == 400
-    assert "邮箱" in response.json()["error"]
-    assert client.post("/api/auth/request-code", json={"email": "nope"}).status_code == 400
-
-
 def test_login_flow_sets_session(client):
-    login(client, "student-a@example.com")
+    response = client.post("/api/auth/login", json={"password": ADMIN_PASSWORD})
+    assert response.status_code == 200, response.text
+    assert response.json() == {"ok": True, "user": {"email": "local@localhost"}}
+    assert auth.SESSION_COOKIE in response.cookies
+
     body = client.get("/api/auth/me").json()
-    assert body["user"]["email"] == "student-a@example.com"
+    assert body == {"user": {"email": "local@localhost"}}
+    assert "mailEnabled" not in body["user"], "单机版没有邮件开关"
 
 
-def test_wrong_code_rejected(client):
-    inject_code("student-bad@example.com", "111111")
-    response = client.post("/api/auth/verify", json={"email": "student-bad@example.com", "code": "222222"})
+def test_wrong_password_is_400_not_500(client):
+    response = client.post("/api/auth/login", json={"password": ADMIN_PASSWORD + "-wrong"})
     assert response.status_code == 400
-    assert "不正确" in response.json()["error"]
-
-
-def test_logout_invalidates_session(client):
-    login(client, "student-c@example.com")
-    client.post("/api/auth/logout")
+    assert "口令不正确" in response.json()["error"]
+    assert auth.SESSION_COOKIE not in response.cookies
     assert client.get("/api/auth/me").status_code == 401
 
 
-def test_ip_rate_limit_returns_429_with_retry_after(client):
-    auth.limiters["request_ip"] = SlidingWindow(600_000, 5)
+def test_login_without_configured_admin_password_is_400(client, monkeypatch):
+    monkeypatch.setattr(cfg.config, "admin_password", "")
+    response = client.post("/api/auth/login", json={"password": ADMIN_PASSWORD})
+    assert response.status_code == 400
+    assert "CSU_DK_ADMIN_PASSWORD" in response.json()["error"]
+    assert auth.SESSION_COOKIE not in response.cookies
+
+
+def test_logout_invalidates_session(client):
+    login(client)
+    assert client.post("/api/auth/logout").status_code == 200
+    assert client.get("/api/auth/me").status_code == 401
+
+
+def test_login_rate_limit_returns_429_with_retry_after(client, monkeypatch):
+    monkeypatch.setattr(auth, "_login_limiter", SlidingWindow(600_000, 5))
     last = None
-    for index in range(6):
-        last = client.post("/api/auth/request-code", json={"email": f"limit-{index}@example.com"})
+    for _ in range(6):
+        last = client.post("/api/auth/login", json={"password": "wrong"})
     assert last.status_code == 429
     assert last.json()["code"] == "rate_limited"
     assert int(last.headers["retry-after"]) > 0
 
 
 def test_oversized_body_rejected(client):
-    response = client.post("/api/auth/verify", json={"email": "a@b.c", "code": "x" * 200_000})
+    response = client.post("/api/auth/login", json={"password": "x" * 200_000})
     assert response.status_code == 413
 
 
@@ -102,17 +91,18 @@ def make_account(user_id: int, username: str, **overrides) -> dict:
     return db.insert_account(row)
 
 
+_usernames = itertools.count(1)
+
+
 @pytest.fixture()
 def owner(client):
-    login(client, "owner@example.com")
-    user = db.find_user_by_email("owner@example.com")
+    login(client)
+    user = db.find_user_by_email("local@localhost")
+    assert user is not None, "管理员口令登录后应当有固定的本机用户"
     username = f"92{next(_usernames):07d}"
     account = make_account(user["id"], username)
     yield client, user, account
     db.delete_account(user["id"], account["id"])
-
-
-_usernames = itertools.count(1)
 
 
 @pytest.fixture()
@@ -193,17 +183,20 @@ def test_disable_account(owner, monkeypatch):
     })]
 
 
-def test_accounts_are_isolated_per_user(owner):
-    _, _, account = owner
+def test_sessions_of_the_single_local_user_share_accounts(owner):
+    """单机版只有一个本机用户，另一个会话看到的仍是同一批账号。"""
+    client, user, account = owner
     other = TestClient(app)
-    login(other, "outsider@example.com")
+    login(other)
 
-    assert other.get("/api/accounts").json()["accounts"] == []
-    assert other.patch(f"/api/accounts/{account['id']}", json={"enabled": False}).status_code == 404
-    assert other.delete(f"/api/accounts/{account['id']}").status_code == 404
-    assert other.get(f"/api/accounts/{account['id']}/records").status_code == 404
-    assert other.post(f"/api/accounts/{account['id']}/run").status_code == 404
-    assert db.get_account_by_id(account["id"])["enabled"] == 1
+    for session in (client, other):
+        accounts = session.get("/api/accounts").json()["accounts"]
+        assert account["id"] in {item["id"] for item in accounts}
+    assert db.find_user_by_email("local@localhost")["id"] == user["id"]
+
+    response = other.patch(f"/api/accounts/{account['id']}", json={"enabled": False})
+    assert response.status_code == 200, response.text
+    assert db.get_account_by_id(account["id"])["enabled"] == 0
 
 
 def test_static_pages_not_cached(client):
@@ -224,11 +217,11 @@ def test_dashboard_requires_login(client):
 
 
 def test_dashboard_renders_accounts_after_login(client):
-    login(client, "ui@example.com")
+    login(client)
     response = client.get("/dashboard")
     assert response.status_code == 200
     assert "账号列表" in response.text
-    assert "ui@example.com" in response.text
+    assert "本机用户" in response.text
 
 
 def test_add_account_happy_path_stores_everything(owner, monkeypatch):
@@ -270,22 +263,6 @@ def test_add_account_happy_path_via_ui_form(owner, monkeypatch):
     assert account["dkdz"] == "", "楼栋留到首次打卡"
     assert account["token"] == "tok2"
     db.delete_account(user["id"], account["id"])
-
-
-def test_captcha_consume_rolls_back_when_session_creation_fails(client, monkeypatch):
-    from app import auth
-
-    inject_code("rollback@example.com", "777777")
-
-    def boom(*_args, **_kwargs):
-        raise RuntimeError("模拟建会话失败")
-
-    monkeypatch.setattr(auth, "_insert_session", boom)
-    with pytest.raises(RuntimeError):
-        client.post("/api/auth/verify", json={"email": "rollback@example.com", "code": "777777"})
-
-    after = db.latest_login_code("rollback@example.com")
-    assert after["used"] == 0, "事务回滚后验证码应当还是可用的"
 
 
 def test_edit_account_keeps_building_empty_until_checkin(owner, monkeypatch):

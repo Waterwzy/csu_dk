@@ -23,15 +23,6 @@ CREATE TABLE IF NOT EXISTS accounts (
   not_before        TEXT,
   UNIQUE(user_id, csu_username)
 );
-CREATE TABLE IF NOT EXISTS login_codes (
-  id          INTEGER PRIMARY KEY AUTOINCREMENT,
-  email       TEXT NOT NULL,
-  code_hash   TEXT NOT NULL,
-  expires_at  TEXT NOT NULL,
-  used        INTEGER NOT NULL DEFAULT 0,
-  attempts    INTEGER NOT NULL DEFAULT 0,
-  created_at  TEXT NOT NULL
-);
 CREATE TABLE IF NOT EXISTS records (
   id         INTEGER PRIMARY KEY AUTOINCREMENT,
   account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
@@ -55,19 +46,6 @@ CREATE TABLE IF NOT EXISTS scheduler_lease (
   owner        TEXT NOT NULL,
   heartbeat_at TEXT NOT NULL
 );
-CREATE TABLE IF NOT EXISTS credential_notices (
-  account_id INTEGER PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE,
-  attempts   INTEGER NOT NULL DEFAULT 0,
-  next_at    TEXT NOT NULL
-);
-CREATE TABLE IF NOT EXISTS schedule_notices (
-  account_id    INTEGER PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE,
-  not_before    TEXT NOT NULL,
-  checkin_start TEXT NOT NULL,
-  checkin_end   TEXT NOT NULL,
-  attempts      INTEGER NOT NULL DEFAULT 0,
-  next_at       TEXT NOT NULL
-);
 CREATE TABLE IF NOT EXISTS sessions (
   token_hash  TEXT PRIMARY KEY,
   user_id     INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -83,7 +61,6 @@ CREATE TABLE IF NOT EXISTS users (
 );
 CREATE INDEX IF NOT EXISTS idx_accounts_auth_error ON accounts(auth_error);
 CREATE INDEX IF NOT EXISTS idx_accounts_username ON accounts(csu_username);
-CREATE INDEX IF NOT EXISTS idx_codes_email ON login_codes(email, id DESC);
 CREATE INDEX IF NOT EXISTS idx_records_account ON records(account_id, id DESC);
 CREATE INDEX IF NOT EXISTS idx_records_account_run ON records(account_id, run_at);
 CREATE INDEX IF NOT EXISTS idx_verifications_next ON verifications(next_at);

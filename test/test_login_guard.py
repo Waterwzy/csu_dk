@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import pytest
 import requests
 
-from app import accounts, checkin, db, ratelimit
+from app import accounts, checkin, db, exits, ratelimit
 from app import config as cfg
 from app.clock import local_now, to_local_iso
 from app.crypto import encrypt_secret
@@ -321,123 +321,95 @@ def test_global_login_burst_is_capped(real_login, audit, monkeypatch):
     assert audit[-1]["result"] == "login_rate_limited"
 
 
-def test_frozen_exit_switches_to_next_proxy(monkeypatch):
-    """首选出口被冻结后切换到下一个代理，冷却结束后恢复首选出口。"""
-    import time
-
-    from app import exits
-
-    monkeypatch.setattr(cfg, "config", cfg.config.model_copy(
-        update={"outbound_proxies": (
-            "http://127.0.0.1:1091", "http://127.0.0.1:1092")}))
-    exits.reset()
-    assert exits.current() == "http://127.0.0.1:1091"
-
-    assert exits.mark_frozen("http://127.0.0.1:1091", "学校冻结") == \
-        "http://127.0.0.1:1092"
+def test_direct_exit_is_always_healthy():
+    """单机版去掉代理轮询：出口恒为直连，且始终健康。"""
+    assert exits.current() == ""
+    assert exits.current() == "", "多次读取不会轮询到别的出口"
     assert exits.available() is True
-
-    exits._frozen_until["http://127.0.0.1:1091"] = time.time() - 1      # 冷却过期
-    assert [exits.current(), exits.current(), exits.current()] == [
-        "http://127.0.0.1:1091", "http://127.0.0.1:1092", "http://127.0.0.1:1091",
-    ]
+    assert exits.summary() == {"healthy": 1, "total": 1}
+    assert exits.summary() == {"healthy": 1, "total": 1}, "只读，不推进任何状态"
 
 
-def test_healthy_exits_are_round_robin(monkeypatch):
-    from app import exits
+def test_mark_frozen_never_switches_and_keeps_direct_exit(monkeypatch):
+    events: list[dict] = []
+    monkeypatch.setattr(exits, "log_event",
+                        lambda event, **fields: events.append({"event": event, **fields}))
 
-    monkeypatch.setattr(cfg, "config", cfg.config.model_copy(
-        update={"outbound_proxies": (
-            "http://127.0.0.1:1091", "http://127.0.0.1:1092")}))
-    exits.reset()
-    assert [exits.current() for _ in range(6)] == [
-        "http://127.0.0.1:1091", "http://127.0.0.1:1092",
-        "http://127.0.0.1:1091", "http://127.0.0.1:1092",
-        "http://127.0.0.1:1091", "http://127.0.0.1:1092",
-    ]
+    assert exits.mark_frozen("", "学校冻结") is None
+    assert exits.mark_frozen("http://legacy:1091", "学校冻结") is None
 
-
-def test_exit_summary_counts_healthy_exits(monkeypatch):
-    from app import exits
-
-    monkeypatch.setattr(cfg, "config", cfg.config.model_copy(
-        update={"outbound_proxies": (
-            "http://127.0.0.1:1091", "http://127.0.0.1:1092")}))
-    exits.reset()
-    assert exits.summary() == {"healthy": 2, "total": 2}
-    assert exits.summary() == {"healthy": 2, "total": 2}  # 只读，不推进轮询
-
-    exits.mark_frozen("http://127.0.0.1:1091", "学校冻结")
-    assert exits.summary() == {"healthy": 1, "total": 2}
-
-    exits.mark_frozen("http://127.0.0.1:1092", "学校冻结")
-    assert exits.summary() == {"healthy": 0, "total": 2}
-    assert exits.available() is False
+    assert [event["event"] for event in events] == ["exit.frozen", "exit.frozen"]
+    assert exits.current() == ""
+    assert exits.available() is True
+    assert exits.summary() == {"healthy": 1, "total": 1}, "直连没有备用出口可冷却"
 
 
-def test_exit_summary_without_proxies(monkeypatch):
-    from app import exits
+def test_mark_unreachable_only_logs_without_cooling(monkeypatch):
+    events: list[dict] = []
+    monkeypatch.setattr(exits, "log_event",
+                        lambda event, **fields: events.append({"event": event, **fields}))
 
-    monkeypatch.setattr(cfg, "config", cfg.config.model_copy(update={"outbound_proxies": ()}))
-    exits.reset()
-    assert exits.summary() == {"healthy": 0, "total": 0}
-    assert exits.available() is False
-    from app.errors import AppError
+    exits.mark_unreachable("")
+    exits.mark_unreachable("http://legacy:1091")
 
-    with pytest.raises(AppError, match="未配置校园网代理"):
-        exits.current()
-
-
-def test_frozen_exit_retries_on_fallback(real_login, audit, monkeypatch):
-    from app import exits
-
-    monkeypatch.setattr(cfg, "config", cfg.config.model_copy(
-        update={"outbound_proxies": (
-            "http://127.0.0.1:1091", "http://127.0.0.1:1092")}))
-    exits.reset()
-    frozen = CasIpFrozenError("您的IP已被冻结")
-    primary = FakeLogin([frozen, None])
-    primary.exit = "http://127.0.0.1:1091"
-
-    assert checkin.cas_login(primary, USERNAME, "pw", entry=checkin.ENTRY_CHECKIN) == "html"
-    assert primary.calls == 2
-    assert primary.exit == "http://127.0.0.1:1092"
-    assert [event["result"] for event in audit] == ["ip_frozen", "ok"]
-    assert checkin.login_pause_remaining() == 0  # 还有备选出口，不暂停
+    assert [event["event"] for event in events] == ["exit.unreachable", "exit.unreachable"]
+    assert exits.current() == ""
+    assert exits.available() is True
+    assert exits.summary() == {"healthy": 1, "total": 1}, "直连不可达也不冷却"
 
 
-def test_both_exits_frozen_then_pauses(real_login, audit, monkeypatch):
-    """所有出口都被冻结后暂停密码登录。"""
-    from app import exits
+def test_exit_reset_is_idempotent():
+    for _ in range(3):
+        exits.reset()
+    assert exits.current() == ""
+    assert exits.available() is True
+    assert exits.summary() == {"healthy": 1, "total": 1}
 
-    monkeypatch.setattr(cfg, "config", cfg.config.model_copy(
-        update={"outbound_proxies": ("http://127.0.0.1:1091", "http://127.0.0.1:1092")}))
-    exits.reset()
-    frozen = CasIpFrozenError("您的IP已被冻结")
-    client = FakeLogin([frozen, frozen])
-    client.exit = "http://127.0.0.1:1091"
+
+def test_frozen_ip_pauses_logins_after_single_attempt(real_login, audit):
+    """学校冻结本机 IP：单机版没有备用出口，只尝试一次并暂停登录。"""
+    client = FakeLogin([CasIpFrozenError("您的IP已被冻结"), None])  # 若被重试，第二次会成功
 
     with pytest.raises(CasIpFrozenError):
         checkin.cas_login(client, USERNAME, "pw", entry=checkin.ENTRY_CHECKIN)
-    assert client.calls == 2
-    assert [event["result"] for event in audit] == ["ip_frozen", "ip_frozen"]
-    assert checkin.login_pause_remaining() > 0  # 所有出口都在冷却，暂停密码登录
-    assert audit[-1]["paused_until"]
+
+    assert client.calls == 1, "没有可切换的出口，不该重试学校"
+    assert client.exit == ""
+    assert [event["result"] for event in audit] == ["ip_frozen"]
+    assert checkin.login_pause_remaining() > 0, "冻结后必须暂停密码登录"
+    assert audit[-1]["paused_until"], "审计要记录暂停截止时间"
+    assert exits.summary() == {"healthy": 1, "total": 1}
 
 
-def test_unreachable_exit_switches_and_retries(real_login, audit, monkeypatch):
-    from app import exits
+def test_paused_login_is_blocked_then_resumes(real_login, audit, monkeypatch):
+    """暂停期内不再请求学校；暂停结束后恢复登录。"""
+    with pytest.raises(CasIpFrozenError):
+        checkin.cas_login(FakeLogin(CasIpFrozenError("您的IP已被冻结")), USERNAME, "pw",
+                          entry=checkin.ENTRY_CHECKIN)
+    assert checkin.login_pause_remaining() > 0
 
-    primary, fallback = "http://127.0.0.1:1091", "http://127.0.0.1:1092"
-    monkeypatch.setattr(cfg, "config", cfg.config.model_copy(
-        update={"outbound_proxies": (primary, fallback)}))
-    exits.reset()
+    blocked = FakeLogin()
+    with pytest.raises(LoginPausedError):
+        checkin.cas_login(blocked, USERNAME, "pw", entry=checkin.ENTRY_CHECKIN)
+    assert blocked.calls == 0, "暂停期内不该再请求学校"
+    assert audit[-1]["result"] == "global_paused"
+
+    monkeypatch.setattr(checkin, "_login_paused_until", 0.0)  # 模拟冷却期结束
+    assert checkin.login_pause_remaining() == 0
+    resumed = FakeLogin()
+    assert checkin.cas_login(resumed, USERNAME, "pw", entry=checkin.ENTRY_CHECKIN) == "html"
+    assert resumed.calls == 1
+    assert audit[-1]["result"] == "ok"
+
+
+def test_direct_connection_failure_retries_once_then_succeeds(real_login, audit, monkeypatch):
+    """直连偶发连接失败：自动重试一次，成功后不冷却出口。"""
     client = ZhxgClient()
     requests_made = []
 
     def request(session, method, _url, **_kwargs):
         requests_made.append((session.csu_exit, method))
-        if session.csu_exit == primary:
+        if len(requests_made) == 1:
             raise requests.exceptions.ConnectionError("Connection reset by peer")
         return SimpleNamespace(
             text="var uid = 'test-student';",
@@ -449,35 +421,19 @@ def test_unreachable_exit_switches_and_retries(real_login, audit, monkeypatch):
 
     assert checkin.cas_login(client, USERNAME, "pw", entry=checkin.ENTRY_CHECKIN) == "business-token"
 
-    assert requests_made == [(primary, "GET"), (fallback, "GET"), (fallback, "POST")]
-    assert client.exit == fallback
-    assert exits.summary() == {"healthy": 1, "total": 2}
+    assert requests_made == [("", "GET"), ("", "GET"), ("", "POST")]
+    assert client.exit == ""
+    assert exits.summary() == {"healthy": 1, "total": 1}
     assert [event["result"] for event in audit] == ["exit_unreachable", "ok"]
 
 
-def test_unreachable_exit_retries_only_once(real_login, audit, monkeypatch):
-    from app import exits
-
-    exits.reset()
+def test_unreachable_connection_retries_only_once(real_login, audit):
     error = ExitUnreachableError()
     client = FakeLogin([error, error, None])
-    client.exit = "http://127.0.0.1:1091"
 
     with pytest.raises(ExitUnreachableError):
         checkin.cas_login(client, USERNAME, "pw", entry=checkin.ENTRY_CHECKIN)
 
-    assert client.calls == 2
+    assert client.calls == 2, "连接失败最多自动重试一次"
     assert [event["result"] for event in audit] == ["exit_unreachable", "exit_unreachable"]
-
-
-def test_failover_retries_only_once(real_login, audit, monkeypatch):
-    """即使出口管理器持续返回可用出口，也最多自动重试一次。"""
-    frozen = CasIpFrozenError("您的IP已被冻结")
-    client = FakeLogin([frozen, frozen, None])
-    monkeypatch.setattr("app.exits.mark_frozen", lambda *_args: "http://another-exit:1091")
-
-    with pytest.raises(CasIpFrozenError):
-        checkin.cas_login(client, USERNAME, "pw", entry=checkin.ENTRY_CHECKIN)
-
-    assert client.calls == 2
-    assert [event["result"] for event in audit] == ["ip_frozen", "ip_frozen"]
+    assert exits.summary() == {"healthy": 1, "total": 1}

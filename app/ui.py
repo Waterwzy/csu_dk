@@ -10,10 +10,9 @@ from fastapi.templating import Jinja2Templates
 
 from . import accounts as accounts_service
 from . import auth, db, netinfo
-from . import config as cfg
 from .checkin import relogin, run_checkin
 from .domain import CheckinStatus, Trigger
-from .errors import AppError, RateLimitError
+from .errors import AppError
 from .redaction import scrub_optional
 from .views import BADGE_CLASS, account_view, fmt, fmt_full, status_label
 
@@ -45,6 +44,7 @@ def _context(user: dict, **extra) -> dict:
         "email": user["email"],
         "rows": [account_view(account, verifying=account["id"] in verifying)
                  for account in db.list_accounts(user["id"])],
+        "failures": db.list_recent_failures(user["id"], 20),
         "open_id": None,
         "editing": None,
         "messages": {},
@@ -61,6 +61,8 @@ def _context(user: dict, **extra) -> dict:
         context["account"]["last_message"] = scrub_optional(context["account"].get("last_message"))
     for record in context["records"]:
         record["message"] = scrub_optional(record.get("message"))
+    for failure in context["failures"]:
+        failure["message"] = scrub_optional(failure.get("message"))
     for item in context["messages"].values():
         item["text"] = scrub_optional(item.get("text"))
     context["msg"] = scrub_optional(context.get("msg"))
@@ -108,8 +110,7 @@ def page_donate(request: Request):
 def page_login(request: Request):
     if _user(request):
         return RedirectResponse("/dashboard", status_code=303)
-    return _render(request, "login.html",
-                   {"sent": False, "msg": "", "msg_kind": "", "email": "", "code": "", "cooldown": 0})
+    return _render(request, "login.html", {"msg": "", "msg_kind": ""})
 
 
 @router.get("/dashboard", response_class=HTMLResponse)
@@ -120,36 +121,11 @@ def page_dashboard(request: Request):
     return _render(request, "dashboard.html", _context(user))
 
 
-@router.post("/ui/code", response_class=HTMLResponse)
-def ui_code(request: Request, email: str = Form("")):
-    context = {"sent": False, "msg": "", "msg_kind": "", "email": email, "code": "", "cooldown": 0}
-    try:
-        result = auth.request_login_code(email, netinfo.client_ip(request))
-    except RateLimitError as error:
-        return _render(request, "partials/login_form.html",
-                       {**context, "sent": True, "msg": error.message, "msg_kind": "err",
-                        "cooldown": error.retry_after_sec})
-    except AppError as error:
-        return _render(request, "partials/login_form.html", {**context, "msg": error.message, "msg_kind": "err"})
-
-    context["sent"] = True
-    context["cooldown"] = cfg.config.code_cooldown_seconds
-    if result.get("sent"):
-        context["msg"] = "验证码已发送，请查收邮件"
-    elif netinfo.is_local_request(request):
-        context.update(msg=f"本地调试模式，验证码：{result.get('dev_code', '')}", code=result.get("dev_code", ""))
-    else:
-        # 调试验证码只回显给本机请求；远端只提示去服务端日志看，防止公网部署时任意邮箱验证码外泄
-        context["msg"] = "本地调试模式（未配置邮件服务），验证码已打印在服务端日志"
-    return _render(request, "partials/login_form.html", context)
-
-
 @router.post("/ui/login")
-def ui_login(request: Request, email: str = Form(""), code: str = Form("")):
-    context = {"sent": True, "msg": "", "msg_kind": "err", "email": email, "code": ""}
+def ui_login(request: Request, password: str = Form("")):
+    context = {"msg": "", "msg_kind": "err"}
     try:
-        result = auth.verify_login_code(email, code, netinfo.client_ip(request),
-                                        request.headers.get("user-agent", ""))
+        result = auth.login_with_password(password, netinfo.client_ip(request))
     except AppError as error:
         return _render(request, "partials/login_form.html", {**context, "msg": error.message})
     if not result.ok:
@@ -167,6 +143,14 @@ def ui_logout(request: Request):
     response = Response(status_code=204, headers={"HX-Redirect": "/"})
     response.delete_cookie(auth.SESSION_COOKIE, path="/")
     return response
+
+
+@router.get("/ui/failures", response_class=HTMLResponse)
+def ui_failures(request: Request):
+    user = _user(request)
+    if not user:
+        return _to_login(request)
+    return _render(request, "partials/failures.html", _context(user))
 
 
 @router.get("/ui/accounts", response_class=HTMLResponse)

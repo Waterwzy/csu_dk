@@ -405,9 +405,8 @@ def test_engine_skipped_when_already_checked_in(user, monkeypatch):
 
 
 @pytest.mark.parametrize("phase", ["status", "location", "base", "jitter"])
-def test_engine_retries_exit_failure_before_submit(user, monkeypatch, phase):
-    monkeypatch.setattr(cfg, "config", cfg.config.model_copy(
-        update={"outbound_proxies": ("http://127.0.0.1:1091", "http://127.0.0.1:1092")}))
+def test_engine_fails_without_exit_failover_before_submit(user, monkeypatch, phase):
+    """直连版没有备用出口：提交前连不上学校只尝试一次并落失败记录。"""
     first = EngineClient({"sfydk": 0, "kdk": True}, location={"canDk": True})
     second = EngineClient({"sfydk": 1, "dksj": "2026-09-12 20:18:43"})
     account = engine_account(user, monkeypatch, first, dkdz="升华8栋" if phase == "jitter" else "")
@@ -436,17 +435,22 @@ def test_engine_retries_exit_failure_before_submit(user, monkeypatch, phase):
         monkeypatch.setattr(cfg.config, "checkin_jitter_meters", 50)
         monkeypatch.setattr(checkin.buildings, "verdict", unavailable)
 
+    events = []
+    monkeypatch.setattr(checkin, "log_event",
+                        lambda event, **fields: events.append((event, fields)))
     result = engine_status(account)
 
-    assert result["status"] == "skipped"
-    assert calls == [first, second]
+    assert checkin.exits.summary() == {"healthy": 1, "total": 1}
+    assert calls == [first], "直连只有一个出口，不该重建客户端或切换出口"
     assert first.submitted is None
-    assert [record["status"] for record in db.list_records(account["id"])] == ["skipped"]
+    assert result["status"] == "failed"
+    assert result["message"] == "网络出口重试失败，请稍后重试"
+    assert [record["status"] for record in db.list_records(account["id"])] == ["failed"]
+    assert [event for event, _fields in events if event == "checkin.exit_retry"] == ["checkin.exit_retry"]
 
 
 def test_engine_bounds_exit_retries(user, monkeypatch):
-    monkeypatch.setattr(cfg, "config", cfg.config.model_copy(
-        update={"outbound_proxies": ("http://127.0.0.1:1091",)}))
+    """直连只有 1 个出口，出口故障最多尝试一次。"""
     calls = []
 
     class DeadExitClient(EngineClient):
@@ -1015,8 +1019,6 @@ def test_verification_read_error_is_deferred(user, monkeypatch):
 
 @pytest.mark.parametrize("error", [TimeoutError("Read timed out"), ExitUnreachableError()])
 def test_submit_connection_failure_is_deferred(user, monkeypatch, error):
-    monkeypatch.setattr(cfg, "config", cfg.config.model_copy(
-        update={"outbound_proxies": ("http://127.0.0.1:1091",)}))
     client = EngineClient({"sfydk": 0, "kdk": True, "dkbc": "校内住宿打卡"},
                           location={"canDk": True, "yxMc": "升华8栋", "pcMi": 12})
     account = engine_account(user, monkeypatch, client, dkdz="升华8栋")
@@ -1328,18 +1330,20 @@ def test_no_task_settles_only_the_current_window(user, monkeypatch):
 
 
 def test_manual_attempts_do_not_extend_scheduled_retries(user, monkeypatch):
-    """手动记录不影响自动尝试次数的统计。"""
+    """手动失败不改变自动重试节奏：只有 scheduled 记录决定下一次尝试。"""
     from app import scheduler
 
     monkeypatch.setattr(cfg.config, "checkin_start", "20:00")
     account = make_account(user["id"])
-    for minute in (1, 11, 21):
-        db.add_record(account["id"], f"2026-09-22T20:{minute:02d}:00", "schedule", "failed", "失败")
-    for minute in (31, 41):
+    db.add_record(account["id"], "2026-09-22T20:00:00", "schedule", "failed", "失败")
+    for minute in (1, 2, 3, 4):
         db.add_record(account["id"], f"2026-09-22T20:{minute:02d}:00", "manual", "failed", "失败")
     account = db.get_account_by_id(account["id"])
 
-    assert scheduler._ready(account, datetime(2026, 9, 22, 22, 0)) is False  # noqa: DTZ001
+    assert scheduler.RETRY_INTERVAL_MINUTES == 5
+    # 距上次 scheduled 失败不足 5 分钟不重试；满 5 分钟即重试，手动失败不延长间隔。
+    assert scheduler._ready(account, datetime.fromisoformat("2026-09-22T20:04:00")) is False
+    assert scheduler._ready(account, datetime.fromisoformat("2026-09-22T20:05:00")) is True
 
 
 def test_scheduled_retry_gap_uses_scheduled_records(user, monkeypatch):
@@ -1348,12 +1352,14 @@ def test_scheduled_retry_gap_uses_scheduled_records(user, monkeypatch):
     monkeypatch.setattr(cfg.config, "checkin_start", "20:00")
     account = make_account(user["id"])
     db.add_record(account["id"], "2026-09-22T20:00:00", "schedule", "failed", "失败")
-    for minute in (1, 2, 4):
+    db.add_record(account["id"], "2026-09-22T20:10:00", "schedule", "failed", "失败")
+    for minute in (12, 13):
         db.add_record(account["id"], f"2026-09-22T20:{minute:02d}:00", "manual", "failed", "失败")
     account = db.get_account_by_id(account["id"])
 
-    assert scheduler._ready(account, datetime(2026, 9, 22, 20, 5, 0)) is False  # noqa: DTZ001
-    assert scheduler._ready(account, datetime(2026, 9, 22, 20, 11, 0)) is True  # noqa: DTZ001
+    # 间隔基于最近一次 scheduled 记录；手动记录不重置间隔。
+    assert scheduler._ready(account, datetime.fromisoformat("2026-09-22T20:14:00")) is False
+    assert scheduler._ready(account, datetime.fromisoformat("2026-09-22T20:15:00")) is True
 
 
 def test_save_checkin_windows_defer_accounts_until_their_own_start(user, monkeypatch):
@@ -1484,10 +1490,53 @@ def test_waiting_records_do_not_exhaust_retries(user, monkeypatch):
 
     monkeypatch.setattr(cfg.config, "checkin_start", "18:00")
     account = make_account(user["id"])
-    for minute in (0, 10, 20):
-        db.add_record(account["id"], f"2026-09-22T20:{minute:02}:00", "schedule", "waiting", "未到时间")
-    assert not scheduler._ready(account, datetime.fromisoformat("2026-09-22T20:25:00"))
-    assert scheduler._ready(account, datetime.fromisoformat("2026-09-22T20:30:00"))
+    for minute in (0, 5, 10, 15):
+        db.add_record(account["id"], f"2026-09-22T20:{minute:02d}:00", "schedule", "waiting", "未到时间")
+    account = db.get_account_by_id(account["id"])
+
+    assert scheduler._ready(account, datetime.fromisoformat("2026-09-22T20:19:00")) is False  # 仍在 5 分钟内
+    assert scheduler._ready(account, datetime.fromisoformat("2026-09-22T20:20:00")) is True   # 4 次 waiting 也不耗尽
+
+
+def test_ready_retries_without_daily_attempt_cap(user, monkeypatch):
+    """取消每日 3 次上限：窗口内失败 4 次后，满 5 分钟仍会重试。"""
+    from app import scheduler
+
+    monkeypatch.setattr(cfg.config, "checkin_start", "20:00")
+    account = make_account(user["id"])
+    for minute in (0, 6, 12, 18):
+        db.add_record(account["id"], f"2026-09-22T20:{minute:02d}:00", "schedule", "failed", "失败")
+    account = db.get_account_by_id(account["id"])
+
+    assert scheduler.RETRY_INTERVAL_MINUTES == 5
+    assert scheduler._ready(account, datetime(2026, 9, 22, 20, 22)) is False  # noqa: DTZ001
+    assert scheduler._ready(account, datetime(2026, 9, 22, 20, 24)) is True   # noqa: DTZ001
+
+
+def test_ready_skips_retry_after_successful_checkin(user, monkeypatch):
+    from app import scheduler
+
+    monkeypatch.setattr(cfg.config, "checkin_start", "20:00")
+    account = make_account(user["id"])
+    db.update_account(account["id"], {"last_status": "success",
+                                      "last_run_at": "2026-09-22T20:10:00"})
+    account = db.get_account_by_id(account["id"])
+
+    assert scheduler._ready(account, datetime(2026, 9, 22, 20, 16)) is False  # noqa: DTZ001
+    assert scheduler._ready(account, datetime(2026, 9, 22, 22, 0)) is False   # noqa: DTZ001
+
+
+def test_ready_stops_retrying_after_account_window_ends(user, monkeypatch):
+    from app import scheduler
+
+    monkeypatch.setattr(cfg.config, "checkin_start", "20:00")
+    account = make_account(user["id"])
+    db.update_account(account["id"], {"checkin_start": "20:00", "checkin_end": "23:00"})
+    db.add_record(account["id"], "2026-09-22T22:50:00", "schedule", "failed", "失败")
+    account = db.get_account_by_id(account["id"])
+
+    assert scheduler._ready(account, datetime(2026, 9, 22, 22, 59)) is True   # noqa: DTZ001
+    assert scheduler._ready(account, datetime(2026, 9, 22, 23, 1)) is False   # noqa: DTZ001
 
 
 def test_engine_still_fails_on_unknown_business_code(user, monkeypatch):

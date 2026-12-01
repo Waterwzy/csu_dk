@@ -1,4 +1,4 @@
-"""FastAPI 应用。"""
+"""FastAPI 应用（单机版）。"""
 from __future__ import annotations
 
 import pathlib
@@ -18,20 +18,14 @@ from .clock import local_now, to_local_iso
 from .domain import Trigger
 from .errors import AppError, RateLimitError, friendly_message
 from .log import log_event
-from .mailer import mailer_enabled
 from .middleware import BodyLimitMiddleware, SecurityHeadersMiddleware
 from .redaction import scrub_detail, scrub_optional
 from .scheduler import start_scheduler, stop_scheduler
 from .startup import run_startup_checks
 
 
-class RequestCodeBody(BaseModel):
-    email: str = ""
-
-
-class VerifyBody(BaseModel):
-    email: str = ""
-    code: str = ""
+class LoginBody(BaseModel):
+    password: str = ""
 
 
 class AccountBody(BaseModel):
@@ -146,7 +140,6 @@ def health() -> dict:
     return {
         "ok": True,
         "time": _now_iso(),
-        "mail": mailer_enabled(),
         "outboundExits": exits.summary(),
         "checkinStart": cfg.config.checkin_start,
     }
@@ -157,21 +150,10 @@ def public_stats() -> dict:
     return stats.snapshot()
 
 
-@app.post("/api/auth/request-code")
-def request_code(request: Request, payload: RequestCodeBody | None = None) -> dict:
-    result = auth.request_login_code((payload.email if payload else ""), netinfo.client_ip(request))
-    response: dict = {"ok": True, "sent": result.get("sent", False)}
-    if not result.get("sent") and result.get("dev_code") and netinfo.is_local_request(request):
-        response["devCode"] = result["dev_code"]
-    return response
-
-
-@app.post("/api/auth/verify")
-def verify_code(request: Request, response: Response, payload: VerifyBody | None = None) -> dict:
-    result = auth.verify_login_code(payload.email if payload else "",
-                                    payload.code if payload else "",
-                                    netinfo.client_ip(request),
-                                    request.headers.get("user-agent", ""))
+@app.post("/api/auth/login")
+def login(request: Request, response: Response, payload: LoginBody | None = None) -> dict:
+    result = auth.login_with_password(payload.password if payload else "",
+                                      netinfo.client_ip(request))
     if not result.ok:
         return JSONResponse({"error": result.reason}, status_code=400)
 
@@ -190,7 +172,7 @@ def logout(request: Request, response: Response) -> dict:
 @app.get("/api/auth/me")
 def me(request: Request) -> dict:
     user = _current_user(request)
-    return {"user": {"email": user["email"]}, "mailEnabled": mailer_enabled()}
+    return {"user": {"email": user["email"]}}
 
 
 @app.get("/api/accounts")
